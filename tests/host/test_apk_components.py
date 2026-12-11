@@ -102,6 +102,18 @@ class CompleteAPKTest(unittest.TestCase):
         self.assertIn("existing signing key", result.stderr)
         self.assertFalse(missing.exists())
 
+    def test_account_diagnostics_is_opt_in_and_preserves_boot_options(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                stage = Path(self.directory.name) / str(enabled)
+                stage.mkdir()
+                app = packager.stage_sources(stage, account_diagnostics=enabled)
+                kernel = (app / "src/dev/idroid/panel/Kernel.java").read_text()
+                self.assertEqual(kernel.count('cmd.add("--guest-errors");'), int(enabled))
+                self.assertEqual(kernel.count('cmd.add("--panel-port");'), 1)
+                self.assertIn("BatteryLink.socketPath(c)", kernel)
+                self.assertIn('cmd.add("--root");', kernel)
+
 
 if __name__ == "__main__":
     unittest.main()

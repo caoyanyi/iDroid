@@ -52,6 +52,15 @@ Apple 账号登录和 App Store 安装尚不可用；临时恢复认证服务的
 因此正式测试仍使用 GPU。详见 [本轮真机测试记录](device-test-ace6t-20261211.md)；
 [12 月 10 日记录](device-test-ace6t.md)保留为历史诊断。
 
+## 登录诊断构建
+
+打包时可额外使用 `--account-diagnostics`，在启动时为指定的认证进程启用仅错误域
+与错误码收集；默认和普通 CI 构建均不启用。它需要包含 `--guest-errors` 支持的当前
+内核，详见 [开发调试说明](development.md#scoped-guest-error-diagnostics)。该选项不代表
+登录功能已修复，不记录错误消息正文，也不修改认证或证书验证。
+该构建显示为“Orchid 诊断版”。关闭诊断可使用未加此选项的同签名普通构建覆盖更新，
+保留数据；设备上启用的认证服务配置与此日志选项相互独立。
+
 ## GitHub Actions 构建
 
 APK 工作流直接检查成品中的内核、显示层、准备器、GPU、Turnip 配套库、音频、

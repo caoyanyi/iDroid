@@ -21,6 +21,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "dev.orchid.runtime"
 VERSION = "0.3-ace6t-test5"
+ACCOUNT_ERROR_PROGRAMS = "Preferences,akd,adid,appleaccountd,appleidsetupd,accountsd,amsaccountsd,appstored,itunesstored"
 
 
 def version_name(value):
@@ -37,7 +38,7 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def stage_sources(stage):
+def stage_sources(stage, account_diagnostics=False):
     app = stage / "app"
     shutil.copytree(ROOT / "app", app)
     for path in app.rglob("*"):
@@ -46,7 +47,8 @@ def stage_sources(stage):
             text = text.replace("dev_idroid_panel", "dev_orchid_runtime")
             path.write_text(text)
     manifest = app / "AndroidManifest.xml"
-    manifest.write_text(manifest.read_text().replace('android:label="iDroid"', 'android:label="Orchid 测试版"'))
+    label = "Orchid 诊断版" if account_diagnostics else "Orchid 测试版"
+    manifest.write_text(manifest.read_text().replace('android:label="iDroid"', 'android:label="' + label + '"'))
     sources = app / "src/dev/idroid/panel"
     main = sources / "MainActivity.java"
     main.write_text(main.read_text().replace("UpdateCheck.onLaunch(this);", "// Local builds have their own signing key and update channel."))
@@ -58,6 +60,8 @@ def stage_sources(stage):
     if text.count(anchor) != 1:
         raise RuntimeError("Kernel boot options changed: review test-app port isolation")
     text = text.replace(anchor, '        cmd.add("--panel-port");\n        cmd.add(String.valueOf(PanelLink.PORT));\n' + anchor)
+    if account_diagnostics:
+        text = text.replace(anchor, '        cmd.add("--guest-errors");\n        cmd.add("' + ACCOUNT_ERROR_PROGRAMS + '");\n' + anchor)
     kernel.write_text(text)
     panel = sources / "PanelLink.java"
     panel.write_text(panel.read_text().replace("static final int PORT = 27042;", "static final int PORT = 28042;"))
@@ -77,6 +81,9 @@ def stage_sources(stage):
         attribution = "基于 iDroid 的本地修复测试构建。" if chinese else "A local test build based on iDroid."
         limitations = ("测试版：包含上游网络、电池和 WebKit 更新，具体设备表现仍需验证。Apple 账号及 iCloud 登录暂不支持。"
                        if chinese else "Test build: includes upstream networking, battery and WebKit updates; device behavior still needs verification. Apple Account and iCloud sign-in are not supported.")
+        if account_diagnostics:
+            limitations = (("账号问题诊断构建：收集错误码诊断信息，不记录登录输入原文。" if chinese else
+                            "Account diagnostic build: collects error-code diagnostics without recording login input. ") + limitations)
         text = text.replace('name="about_body">', 'name="about_body">' + attribution + '\\n\\n')
         text = text.replace('name="welcome_body">', 'name="welcome_body">' + limitations + '\\n\\n')
         trademark = ("iDroid 的名称和图标属于原项目。本测试版使用独立名称和图标，未获原项目背书。"
@@ -162,6 +169,8 @@ def main():
     parser.add_argument("--version-code", type=int, default=7)
     parser.add_argument("--keystore", type=Path,
                         help="Existing signing key; defaults to the persistent local Orchid test key")
+    parser.add_argument("--account-diagnostics", action="store_true",
+                        help="Enable scoped, redacted guest error-code collection at boot")
     args = parser.parse_args()
     if args.version_code < 1:
         parser.error("--version-code must be positive")
@@ -185,7 +194,7 @@ def main():
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
-    app = stage_sources(stage)
+    app = stage_sources(stage, args.account_diagnostics)
     libs = native_display(args, stage)
     for name in ("gen", "classes", "dex"):
         (stage / name).mkdir()
@@ -253,6 +262,7 @@ def main():
                 ["git", "status", "--porcelain", "--untracked-files=normal"], text=True).strip()),
             "retained_release_libraries": retained,
             "firmware_included": False, "known_limitations": ["Device validation pending", "GPU fixes depend on the supplied prebuilt components", "Apple Account/iCloud sign-in unsupported"]}
+    info["account_diagnostics"] = args.account_diagnostics
     apk.with_suffix(".build-info.json").write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
     apk.with_suffix(".apk.sha256").write_text(info["apk_sha256"] + "  " + apk.name + "\n")
     print("APK:", apk, "bytes:", apk.stat().st_size, flush=True)

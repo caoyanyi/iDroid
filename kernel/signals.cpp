@@ -28,6 +28,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "guest_errors.h"
 #include "memobj.h"
 #include "proc.h"
 #include "trap.h"
@@ -370,6 +371,7 @@ void read_guest_string(uint64_t addr, char* out, size_t cap) {
 // the Swift runtime, libdispatch and others put the reason before they stop the process.
 // On a phone the reason is in the crash log; here it is logged with the fault.
 void log_crash_messages() {
+  if (guest_errors_active()) return;  // crash strings can contain unstructured user data
   const uint64_t base = loader::g_cache.base;
   uint32_t images[2];  // imagesOffset, imagesCount
   if (!base || !read_guest(base + 0x1c0, images, sizeof images) || images[1] > 20000) return;
@@ -477,11 +479,11 @@ bool probe_hit(ucontext_t* uc) {
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   auto& m = uc->uc_mcontext;
-  if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
+  if (!guest_errors_active() && (sig == SIGTRAP || sig == SIGSEGV)) kevent::dump_recent();
   logf("ikernel: guest %s (%s pid %d): signal %d code %d pc %#llx lr %#llx sp %#llx fault %#llx", why,
        g_exe_path, proc::self_pid(), sig, si->si_code, (unsigned long long)m.pc, (unsigned long long)m.regs[30],
        (unsigned long long)m.sp, (unsigned long long)reinterpret_cast<uint64_t>(si->si_addr));
-  for (int i = 0; i < 30; i += 4)
+  for (int i = 0; !guest_errors_active() && i < 30; i += 4)
     logf("  x%-2d %016llx x%-2d %016llx x%-2d %016llx x%-2d %016llx", i,
          (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1], i + 2,
          (unsigned long long)(i + 2 < 31 ? m.regs[i + 2] : 0), i + 3,
@@ -547,7 +549,11 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
   } else {
     auto& m = g->uc_mcontext;
-    logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,
+    if (guest_errors_active()) {
+      logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld", self,
+           g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)m.pc,
+           (unsigned long long)m.regs[30], (long long)m.regs[16]);
+    } else logf("ikernel: thread %d (%s pid %d): %s pc %#llx lr %#llx x16 %lld x0 %#llx x1 %#llx x2 %#llx", self,
          g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)m.pc,
          (unsigned long long)m.regs[30], (long long)m.regs[16], (unsigned long long)m.regs[0],
          (unsigned long long)m.regs[1], (unsigned long long)m.regs[2]);

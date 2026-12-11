@@ -90,6 +90,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | --- | --- |
 | `--log trap,missing,load,vm,path,enter,caller,frames` | What to trace: every trap, unimplemented calls, loaded images, memory operations, path translation, trap entries, callers' stacks; `frames` logs once per second the display swaps shown and how long each waited |
 | `--only PROG,…` | Trace only the named programs |
+| `--guest-errors PROG,…` | Enable scoped NSError domain/code collection, suppressing unstructured guest stdout/stderr |
 | `--guest-env K=V` | Add an environment variable to traced programs (`OS_ACTIVITY_DT_MODE=1` routes `os_log` to `stderr`) |
 | `--probe ADDR[:HITS[:REG:OFF[:OFF2]]]` | Log registers (and optional memory dereference) when execution hits a guest address |
 | `--probe-after N` | Delay `--probe` activation until `N` traps have elapsed |
@@ -146,6 +147,32 @@ host scripts. To add a new patch to the shared cache:
    ```
    On a device, point `-patch-only` at
    `root/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld`.
+
+## Scoped guest error diagnostics
+
+For an account operation whose UI reports only a generic failure, use this instead of
+raw trap logging:
+
+```text
+--guest-errors
+Preferences,akd,adid,appleaccountd,appleidsetupd,accountsd,amsaccountsd,appstored,itunesstored
+```
+
+The named programs get `OS_ACTIVITY_DT_MODE=1`; unselected programs do not inherit this
+diagnostic environment from a selected parent while this mode is configured.
+Their stdout/stderr writes, including
+vector, positioned and guarded variants, are consumed without recording message bodies.
+Only allowlisted NSError domain names and signed 32-bit `Code=` values are emitted as
+`ikernel: guest-error ... domain=... code=...`. A `stdio-observed` marker confirms that
+the process wrote to the channel; it does not mean an error was found. Processing is
+bounded to the first 4096 bytes per write, so this is not a complete unified-log reader.
+
+This option is off by default and cannot be combined with `--log`, `--only`, `--probe`
+or `--poke`. Its process filter is separate from `--only`, so the GPU's existing guest
+environment remains in effect for every program. Selected processes' crash strings,
+general-purpose register dumps and recent-event dumps are also omitted; code addresses
+and return-address stacks remain available. Authentication and certificate validation
+are unchanged. Remove these two arguments and restart iOS when collection is finished.
 
 ## Profiling helpers
 

@@ -26,6 +26,7 @@
 #include "darwin.h"
 #include "loader.h"
 #include "log.h"
+#include "guest_errors.h"
 #include "memobj.h"
 #include "path.h"
 #include "signals.h"
@@ -892,6 +893,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_write: case B_write_nocancel: {
+      if (guest_errors_handles(static_cast<int>(a[0])))
+        return host(guest_errors_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]));
       if (log_on(Log::kTrap) && a[2] < 1024) {
         char t[200];
         size_t m = a[2] < sizeof t - 1 ? a[2] : sizeof t - 1;
@@ -914,13 +917,27 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         r = pread(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3]));
       return host(r);
     }
-    case B_pwrite: case B_pwrite_nocancel: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
+    case B_pwrite: case B_pwrite_nocancel:
+      if (guest_errors_handles(static_cast<int>(a[0])))
+        return host(guest_errors_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]));
+      return host(pwrite(static_cast<int>(a[0]), gp<void>(a[1]), a[2], static_cast<off_t>(a[3])));
     case B_pwritev: case B_pwritev_nocancel:
+      if (guest_errors_handles(static_cast<int>(a[0])))
+        return host(guest_errors_writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
       return host(pwritev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2]), static_cast<off_t>(a[3])));
     // Guarded variants (fd, guard*, ...): the guard only makes misuse of the fd fatal.
-    case B_guarded_write_np: return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
-    case B_guarded_pwrite_np: return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
-    case B_guarded_writev_np: return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
+    case B_guarded_write_np:
+      if (guest_errors_handles(static_cast<int>(a[0])))
+        return host(guest_errors_write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
+      return host(write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
+    case B_guarded_pwrite_np:
+      if (guest_errors_handles(static_cast<int>(a[0])))
+        return host(guest_errors_write(static_cast<int>(a[0]), gp<void>(a[2]), a[3]));
+      return host(pwrite(static_cast<int>(a[0]), gp<void>(a[2]), a[3], static_cast<off_t>(a[4])));
+    case B_guarded_writev_np:
+      if (guest_errors_handles(static_cast<int>(a[0])))
+        return host(guest_errors_writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
+      return host(writev(static_cast<int>(a[0]), gp<iovec>(a[2]), static_cast<int>(a[3])));
     case B_readv: case B_readv_nocancel: {
       auto* iov = gp<iovec>(a[1]);
       int cnt = static_cast<int>(a[2]);
@@ -934,6 +951,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return host(r);
     }
     case B_writev: case B_writev_nocancel: {
+      if (guest_errors_handles(static_cast<int>(a[0])))
+        return host(guest_errors_writev(static_cast<int>(a[0]), gp<iovec>(a[1]), static_cast<int>(a[2])));
       if (log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2)) {
         const iovec* v = gp<iovec>(a[1]);
         for (int k = 0; k < static_cast<int>(a[2]) && k < 8; ++k) {
@@ -1503,9 +1522,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       logf("ikernel: %s (pid %d %s) namespace %llu code %#llx: %s", bsd_name(n), proc::self_pid(), g_exe_path,
            (unsigned long long)a[n == B_abort_with_payload ? 0 : 1],
-           (unsigned long long)a[n == B_abort_with_payload ? 1 : 2], str ? gstr(str) : "");
+           (unsigned long long)a[n == B_abort_with_payload ? 1 : 2],
+           guest_errors_active() ? "(payload omitted by guest-errors)" : str ? gstr(str) : "");
       log_guest_frames(c.x()[29]);
-      log_crash_messages();
+      if (!guest_errors_active()) log_crash_messages();
       proc::on_exit(6);
       _exit(134);
     }

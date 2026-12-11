@@ -6,6 +6,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build/runtime-tests
+"${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror \
+  tests/host/guest-errors.cpp kernel/guest_errors.cpp kernel/log.cpp -o build/runtime-tests/guest-errors
+build/runtime-tests/guest-errors
 "${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections \
   tests/host/nettest.cpp kernel/bsd_net.cpp kernel/darwin.cpp kernel/log.cpp -pthread \
   -Wl,--gc-sections -o build/runtime-tests/nettest

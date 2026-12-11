@@ -26,6 +26,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
+#include "guest_errors.h"
 #include "path.h"
 #include "shm.h"
 #include "signals.h"
@@ -256,13 +257,21 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   while (argv_in && argv_in[argc]) ++argc;
   while (envp_in && envp_in[nenv]) ++nenv;
   char** argv = static_cast<char**>(calloc(argc + 1, sizeof(char*)));
-  char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
+  bool error_diagnostics = guest_errors_for(path_buf);
+  char** envp = static_cast<char**>(calloc(nenv + (error_diagnostics ? 2 : 1), sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
-  for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  int env_count = 0;
+  for (int i = 0; i < nenv; ++i) {
+    // Do not let a selected parent spread the debug environment to unselected children.
+    if (guest_errors_configured() && !strncmp(envp_in[i], "OS_ACTIVITY_DT_MODE=", strlen("OS_ACTIVITY_DT_MODE="))) continue;
+    envp[env_count++] = strdup(envp_in[i]);
+  }
+  if (error_diagnostics) envp[env_count++] = strdup("OS_ACTIVITY_DT_MODE=1");
 
   snprintf(g_exe_path, 1024, "%s", path_buf);
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
+  guest_errors_program(path_buf);
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -656,6 +665,7 @@ trap::Sys fork() {
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   g_self = pslot;
+  guest_errors_reset();
   {
     shm::Hold h(g->lock);
     g->procs[pslot].host_pid = getpid();

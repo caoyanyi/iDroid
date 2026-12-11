@@ -12,6 +12,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
 
 set(IKERNEL_COMMON_SOURCES
   kernel/log.cpp
+  kernel/guest_errors.cpp
   kernel/darwin.cpp
   kernel/vm.cpp
   kernel/loader.cpp
@@ -50,3 +51,7 @@ target_link_options(ikernel PRIVATE -static)
 add_executable(portrefs EXCLUDE_FROM_ALL tests/host/portrefs.cpp ${IKERNEL_COMMON_SOURCES})
 target_include_directories(portrefs PRIVATE kernel)
 target_link_options(portrefs PRIVATE -static)
+
+add_executable(guest-errors-test EXCLUDE_FROM_ALL tests/host/guest-errors.cpp kernel/guest_errors.cpp kernel/log.cpp)
+target_include_directories(guest-errors-test PRIVATE kernel)
+target_link_options(guest-errors-test PRIVATE -static)

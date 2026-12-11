@@ -17,6 +17,7 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
+#include "guest_errors.h"
 #include "path.h"
 #include "signals.h"
 #include "threads.h"
@@ -39,7 +40,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--panel-port N] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] "
+          "[--scratch DIR] [--battery-socket PATH] [--guest-errors PROG,...] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -82,6 +83,7 @@ int main(int argc, char** argv) {
   const char* scratch = nullptr;
   const char* battery_socket = nullptr;
   int first_pid = -1;
+  bool raw_probes = false;
   const char* envs[64];
   int nenv = 0;
   envs[nenv++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
@@ -91,16 +93,21 @@ int main(int argc, char** argv) {
   for (; i < argc && argv[i][0] == '-'; ++i) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
+    else if (!strcmp(argv[i], "--guest-errors") && i + 1 < argc) {
+      if (!guest_errors_configure(argv[++i])) usage();
+    }
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if (!strcmp(argv[i], "--guest-env") && i + 1 < argc && proc::g_nguest_env < 16)
       proc::g_guest_env[proc::g_nguest_env++] = argv[++i];
     else if (!strcmp(argv[i], "--probe-after") && i + 1 < argc) g_probe_after = static_cast<uint32_t>(atoi(argv[++i]));
     else if (!strcmp(argv[i], "--poke") && i + 1 < argc) {
+      raw_probes = true;
       char* end;
       uint64_t addr = strtoull(argv[++i], &end, 16);
       if (*end == '=') poke_add(addr, static_cast<uint32_t>(strtoul(end + 1, nullptr, 16)));
     }
     else if (!strcmp(argv[i], "--probe") && i + 1 < argc) {
+      raw_probes = true;
       char* end;
       uint64_t addr = strtoull(argv[++i], &end, 16);
       int hits = 1, reg = -1;
@@ -134,6 +141,10 @@ int main(int argc, char** argv) {
     else usage();
   }
   if (!root || i >= argc) usage();
+  if (guest_errors_configured() && (g_log_mask || g_log_only[0] || raw_probes)) {
+    fprintf(stderr, "--guest-errors cannot be combined with --log, --only, --probe or --poke\n");
+    return 2;
+  }
   envs[nenv] = nullptr;
   const char* program = argv[i];
   snprintf(g_exe_path, sizeof g_exe_path, "%s", program);

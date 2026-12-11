@@ -50,8 +50,10 @@ target_link_options(ikernel PRIVATE -static)
 # Firmware-free regression for the IPC table and its MIG reply, on the device.
 add_executable(portrefs EXCLUDE_FROM_ALL tests/host/portrefs.cpp ${IKERNEL_COMMON_SOURCES})
 target_include_directories(portrefs PRIVATE kernel)
+target_compile_options(portrefs PRIVATE -UNDEBUG)
 target_link_options(portrefs PRIVATE -static)
 
 add_executable(guest-errors-test EXCLUDE_FROM_ALL tests/host/guest-errors.cpp kernel/guest_errors.cpp kernel/log.cpp)
 target_include_directories(guest-errors-test PRIVATE kernel)
+target_compile_options(guest-errors-test PRIVATE -UNDEBUG)
 target_link_options(guest-errors-test PRIVATE -static)

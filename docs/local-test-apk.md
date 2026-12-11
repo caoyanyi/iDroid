@@ -1,0 +1,53 @@
+# Orchid 测试版 APK
+
+2026-12-11：源码已同步上游 `6a92751`，并重新编译内核和固件准备器。图形组件、
+音频及 guest 守护进程取自同一提交的官方 CI 构建，包含新的 DNS 桥接。
+
+当前构建：`0.3-ace6t-test5`，versionCode 7，包名 `dev.orchid.runtime`。
+输出在 `build/releases/orchid-runtime-0.3-ace6t-test5.apk`，同目录有 SHA-256 和构建信息。
+APK SHA-256：`47329df0ee566cdaf3a455fd5c56b9d37395ed5b3257fb5f7bbe305509b5eaaa`。
+
+与此前 Orchid 测试版使用同一包名、同一签名，直接覆盖安装即可。保留下载的
+成员文件、断点、安装完成的 iOS 和设置。更新前先暂停下载或准备过程；不要先卸载、
+清除数据。发布版 `dev.idroid.panel` 是另一个应用，数据不会自动迁移到 Orchid。
+测试签名保存在 `build/orchid-debug.keystore`，后续构建应继续使用并妥善保留它。
+
+## 固件来源
+
+引导的固件步骤提供三种选择，初始默认 Apple 官方：
+
+- **Apple 官方（默认）**：使用项目支持的 Apple IPSW 直链。
+- **自定义下载直链**：填写对应固件的 HTTPS 直链，再检测下载源。
+- **导入 IPSW 文件**：将完整的
+  `iPhone14,7_27.2.1_24B156_Restore.ipsw` 放到手机 Download 目录，选择该文件。
+  支持从已经暂停的在线下载切换到本地导入，不要求删除已有断点。
+
+检测只读取 ZIP 元数据及头部，不下载系统镜像。下载源必须支持正确的 HTTP Range，
+文件大小、所需成员和校验信息须与该固件匹配。HTTPS 重定向保留，拒绝降级到 HTTP。
+安装准备阶段仍可能联网获取少量 Apple 密钥数据，切换 IPSW 下载源不改变这一点。
+
+在线下载只保存所需成员，不保存完整 IPSW。Orchid 的成员位于应用私有目录
+`/data/user/0/dev.orchid.runtime/files/firmware/`，系统位于其旁的 `root/`。
+普通文件选择器不会显示这个私有目录；它用于选择用户自己下载的完整 IPSW。
+
+## 这版包含什么
+
+包含当前工作区的内核、Java 手势/显示生命周期修复、原生显示层，以及下载源选择。
+上下边缘为 Android 保留手势空间，iOS 的控制中心和 Home 手势从应用内画面边缘开始。
+固件准备器包含本地 IPSW 和 Unix socket 描述符导入支持；更新时原地刷新 IOKit
+注册表并安装 DNS 守护进程，不要求重新下载固件。
+
+图形组件来源为 GitHub artifact `16475017354`（`iDroid-6a92751`）；其 ZIP 的 SHA-256
+与 GitHub API 的 digest 一致：
+`6a631721c3e1fa9a7479679b3a3d93b140cb4204316de0a04febe331663ea91f`。
+打包脚本拒绝缺少 DNS 的旧组件包，除非显式提供 `--dns`。
+
+Java 编译、D8、APK 签名、包完整性检查、fwprep Go 测试和主机回归检查通过。
+在 ACE6T 上已覆盖安装并保留原来的系统；电池桥接、部分设置导航、语言切换恢复、
+应用内控制中心及 Home 手势已验证。Safari 能显示并滚动网页，但也出现离线提示和
+加载失败，不能视为网络问题全部解决。
+
+Apple 账号登录和 App Store 安装尚不可用；临时恢复认证服务的诊断不属于本 APK 的
+默认功能。桌面空白小组件、壁纸发白和低对比度仍存在。CPU 渲染对照也有壁纸失败，
+因此正式测试仍使用 GPU。详见 [本轮真机测试记录](device-test-ace6t-20261211.md)；
+[12 月 10 日记录](device-test-ace6t.md)保留为历史诊断。

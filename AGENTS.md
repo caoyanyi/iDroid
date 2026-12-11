@@ -71,6 +71,15 @@ emulation:
 | `spikes/` | Host capability probes (`p0probe.c`) |
 | `work/`, `build/` | Git-ignored working files (firmware, rootfs, `work/src/` reference repos) and build outputs |
 
+## Fork commit workflow
+
+The maintainer requested that current local work be committed in focused batches and
+pushed to `origin/main`. For subsequent project changes, run the relevant verification
+and create focused commits automatically, with DCO sign-off; do not wait for another
+request to commit. Keep firmware, device-only configuration, logs, signing keys, and
+ignored `build/` or `work/` artifacts out of commits. Preserve ongoing device test
+configuration unless the task requires changing it.
+
 ## Quick commands
 
 Target selection: `ANDROID_SERIAL` selects the device (default `emulator-5554`).

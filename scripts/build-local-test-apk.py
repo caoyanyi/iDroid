@@ -23,6 +23,12 @@ PACKAGE = "dev.orchid.runtime"
 VERSION = "0.3-ace6t-test5"
 
 
+def version_name(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}", value):
+        raise argparse.ArgumentTypeError("Use a version without path separators or whitespace")
+    return value
+
+
 def run(*args):
     subprocess.run([str(a) for a in args], check=True, cwd=ROOT)
 
@@ -152,9 +158,19 @@ def main():
     parser.add_argument("--fwprep", type=Path, required=True, help="Fresh preparer with local IPSW descriptor support")
     parser.add_argument("--notices", type=Path, required=True, help="Go and module license notices for the fresh preparer")
     parser.add_argument("--dns", type=Path, help="Current iOS idroid-dns binary, if not in the component APK")
+    parser.add_argument("--version-name", type=version_name, default=VERSION)
+    parser.add_argument("--version-code", type=int, default=7)
+    parser.add_argument("--keystore", type=Path,
+                        help="Existing signing key; defaults to the persistent local Orchid test key")
     args = parser.parse_args()
+    if args.version_code < 1:
+        parser.error("--version-code must be positive")
+    if args.keystore is None:
+        args.keystore = ROOT / "build/orchid-debug.keystore"
+    elif not args.keystore.is_file():
+        parser.error("--keystore must name an existing signing key")
     os.chdir(ROOT)
-    for name in ("components_apk", "android_jar", "sysroot", "builtins", "d8_jar", "kernel", "fwprep", "notices"):
+    for name in ("components_apk", "android_jar", "sysroot", "builtins", "d8_jar", "kernel", "fwprep", "notices", "keystore"):
         setattr(args, name, getattr(args, name).resolve())
     if args.dns:
         args.dns = args.dns.resolve()
@@ -175,8 +191,8 @@ def main():
         (stage / name).mkdir()
     run(args.aapt2, "compile", "--dir", app / "res", "-o", stage / "res.zip")
     run(args.aapt2, "link", "--debug-mode", "-o", stage / "base.apk", "-I", args.android_jar,
-        "--manifest", app / "AndroidManifest.xml", "--java", stage / "gen", "--version-code", "7",
-        "--version-name", VERSION, stage / "res.zip")
+        "--manifest", app / "AndroidManifest.xml", "--java", stage / "gen", "--version-code", args.version_code,
+        "--version-name", args.version_name, stage / "res.zip")
     run("javac", "--release", "8", "-Xlint:-options", "-cp", args.android_jar, "-d", stage / "classes",
         *sorted((app / "src").rglob("*.java")), *sorted((stage / "gen").rglob("*.java")))
     run("java", "-cp", args.d8_jar, "com.android.tools.r8.D8", "--lib", args.android_jar,
@@ -192,8 +208,10 @@ def main():
             elif name.startswith(("assets/installer/", "assets/daemons/")) and not name.endswith("/"):
                 if not name.endswith("/idroid-dns"):
                     out.writestr("assets/daemons/" + name.rsplit("/", 1)[-1], source.read(name))
-            elif name.startswith("lib/arm64-v8a/") and name.rsplit("/", 1)[-1] in (
-                    "libvulkan_freedreno.so", "libidroid_vulkan.so", "libadrenotools.so"):
+            elif name.startswith("lib/arm64-v8a/") and not name.endswith("/") and name not in retained and name.rsplit("/", 1)[-1] not in (
+                    "libikernel.so", "libfwprep.so", "libidroidpanel.so", "libidroidrelay.so"):
+                # Keep the driver and all of its companion hooks, including ones added by
+                # a newer matching component build. The app's own binaries are rebuilt above.
                 out.writestr(name, source.read(name))
         out.writestr("assets/daemons/idroid-dns", dns)
         for path in sorted(libs.iterdir()):
@@ -211,20 +229,23 @@ def main():
                      "GPU host/library, audio driver and guest installer are retained from the supplied component APK.\n"
                      "The firmware preparer is rebuilt from the current workspace with local IPSW support.\n"
                      "Upstream network, battery and WebKit updates require matching components and device validation.\n")
-    keystore = ROOT / "build/orchid-debug.keystore"
+    keystore = args.keystore
     if not keystore.exists():
+        keystore.parent.mkdir(parents=True, exist_ok=True)
         run("keytool", "-genkeypair", "-keystore", keystore, "-storepass", "android", "-keypass", "android",
             "-alias", "orchid", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
             "-dname", "CN=Orchid Runtime local tests")
     releases = ROOT / "build/releases"
     releases.mkdir(exist_ok=True)
-    apk = releases / ("orchid-runtime-" + VERSION + ".apk")
+    apk = releases / ("orchid-runtime-" + args.version_name + ".apk")
     run("zipalign", "-f", "4", stage / "base.apk", stage / "aligned.apk")
-    run("apksigner", "sign", "--ks", keystore, "--ks-key-alias", "orchid", "--ks-pass", "pass:android",
+    # apksigner selects the sole key entry, so CI's debug alias and the local Orchid alias work.
+    run("apksigner", "sign", "--ks", keystore, "--ks-pass", "pass:android",
         "--key-pass", "pass:android", "--out", apk, stage / "aligned.apk")
     run("apksigner", "verify", "--verbose", "--print-certs", apk)
     run("zipalign", "-c", "4", apk)
-    info = {"package": PACKAGE, "version": VERSION, "apk_sha256": sha256(apk),
+    info = {"package": PACKAGE, "version": args.version_name, "version_code": args.version_code,
+            "apk_sha256": sha256(apk),
             "kernel_sha256": sha256(args.kernel), "components_apk_sha256": sha256(args.components_apk),
             "fwprep_sha256": sha256(args.fwprep),
             "apk_bytes": apk.stat().st_size, "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),

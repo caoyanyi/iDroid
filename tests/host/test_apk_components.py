@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import argparse
+import importlib.util
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+import unittest
+import warnings
+import zipfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+checker = module("check_apk", "scripts/check-apk.py")
+packager = module("local_test_apk", "scripts/build-local-test-apk.py")
+
+
+class CompleteAPKTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.apk = Path(self.directory.name) / "app.apk"
+
+    def write(self, omit=None, empty=None):
+        with zipfile.ZipFile(self.apk, "w") as archive:
+            for name in checker.REQUIRED_FILES:
+                if name != omit:
+                    archive.writestr(name, b"" if name == empty else b"component")
+
+    def test_complete_apk_needs_no_git_metadata(self):
+        self.write()
+        checker.check_apk(self.apk)
+
+    def test_each_missing_component_is_rejected(self):
+        for name in checker.REQUIRED_FILES:
+            with self.subTest(name=name):
+                self.write(omit=name)
+                with self.assertRaisesRegex(ValueError, "missing "):
+                    checker.check_apk(self.apk)
+
+    def test_empty_component_is_rejected(self):
+        self.write(empty="assets/daemons/idroid-dns")
+        with self.assertRaisesRegex(ValueError, "empty "):
+            checker.check_apk(self.apk)
+
+    def test_empty_wire_version_marker_is_valid(self):
+        self.write(empty="assets/gpu/reims-graphics.bundle/wire-version-3")
+        checker.check_apk(self.apk)
+
+    def test_duplicate_component_is_rejected(self):
+        self.write()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(self.apk, "a") as archive:
+                archive.writestr("classes.dex", b"duplicate")
+        with self.assertRaisesRegex(ValueError, "duplicate "):
+            checker.check_apk(self.apk)
+
+    def test_corrupted_component_is_rejected(self):
+        self.write()
+        with zipfile.ZipFile(self.apk) as archive:
+            member = archive.getinfo("classes.dex")
+        # ZIP_STORED payload, after the local header and its filename.
+        data = bytearray(self.apk.read_bytes())
+        position = member.header_offset + 30 + len(member.filename.encode())
+        data[position] ^= 1
+        self.apk.write_bytes(data)
+        with self.assertRaisesRegex(ValueError, "CRC check failed"):
+            checker.check_apk(self.apk)
+
+    def test_invalid_archive_is_rejected(self):
+        self.apk.write_bytes(b"not an APK")
+        with self.assertRaises(zipfile.BadZipFile):
+            checker.check_apk(self.apk)
+
+    def test_ci_version_cannot_escape_output_directory(self):
+        self.assertEqual(packager.version_name("ci-abc1234"), "ci-abc1234")
+        self.assertEqual(packager.version_name("0.3-2+local"), "0.3-2+local")
+        for value in ("", "../outside", "a/b", "a\\b", "has space", "a;command"):
+            with self.subTest(value=value):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    packager.version_name(value)
+
+    def test_missing_explicit_keystore_does_not_generate_a_new_identity(self):
+        missing = Path(self.directory.name) / "missing.keystore"
+        command = [sys.executable, str(ROOT / "scripts/build-local-test-apk.py")]
+        for flag in ("--components-apk", "--android-jar", "--sysroot", "--builtins", "--aapt2",
+                     "--d8-jar", "--fwprep", "--notices"):
+            command.extend([flag, str(Path(self.directory.name))])
+        result = subprocess.run(command + ["--keystore", str(missing)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("existing signing key", result.stderr)
+        self.assertFalse(missing.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

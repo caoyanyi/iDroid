@@ -51,3 +51,30 @@ Apple 账号登录和 App Store 安装尚不可用；临时恢复认证服务的
 默认功能。桌面空白小组件、壁纸发白和低对比度仍存在。CPU 渲染对照也有壁纸失败，
 因此正式测试仍使用 GPU。详见 [本轮真机测试记录](device-test-ace6t-20261211.md)；
 [12 月 10 日记录](device-test-ace6t.md)保留为历史诊断。
+
+## GitHub Actions 构建
+
+APK 工作流直接检查成品中的内核、显示层、准备器、GPU、Turnip 配套库、音频、
+安装器、DNS 和许可证，并校验 ZIP 的 CRC。没有 Git tag 时的版本回退提示不会再
+被当成缺少组件。回归检查可运行：
+
+```sh
+python3 -m unittest discover -s tests/host -p 'test_apk_components.py' -v
+python3 scripts/check-apk.py /path/to/app.apk
+```
+
+打包失败时，工作流将打包日志保存为 `apk-build-diagnostics` artifact，保留 7 天；
+仅上传指定日志文件，不包含签名文件或整个构建目录。
+
+在 fork 中，工作流使用同一提交刚构建的组件重新打包为 Orchid，保留独立的包名、
+图标和启动画面。分支构建的版本名为 `ci-提交短哈希`，versionCode 使用提交总数；
+打 tag 时版本名取 tag 去掉开头的 `v`。本地打包可用 `--version-name`、
+`--version-code` 和 `--keystore` 显式指定，避免覆盖以前的构建产物。
+
+要用 CI 产物覆盖手机上现有的 Orchid，仓库 Actions secret `ANDROID_KEYSTORE` 必须
+是同一个签名文件的 Base64 编码；本地测试使用 `build/orchid-debug.keystore`。
+当前脚本使用密码 `android`，签名器自动选择唯一的密钥条目，兼容本地的 `orchid`
+别名和 CI 的 `debug` 别名。签名文件只放在 GitHub secret 或本地忽略目录，不提交到 Git。
+
+没有该 secret 的非 tag 构建仍可生成临时签名测试包，但每次签名不同，不能作为
+现有 Orchid 的覆盖更新；保留手机上的应用与镜像。tag 发布仍要求配置签名 secret。

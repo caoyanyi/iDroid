@@ -2,6 +2,7 @@
 # the IPA installer and DNS bridge) on a Mac, as scripts/build-*.sh do by hand, and keeps it as the run's
 # artifact. A tag v* also puts it on that tag's release: a release made here is the latest at
 # once (not a pre-release), which the app's check for new versions offers (UpdateCheck.java).
+# Changed fork builds are repackaged as Orchid before their APK is published.
 #
 # Signing: the repository secret ANDROID_KEYSTORE (build/debug.keystore, base64) signs with the
 # project's key, so a build installs over the last one. Without it (pull requests from forks)
@@ -41,6 +42,9 @@ jobs:
           test -d "$ANDROID_HOME/ndk/29.0.14206865"
           test -f "$ANDROID_HOME/platforms/android-36/android.jar"
           xcrun --sdk iphoneos --show-sdk-version
+
+      - name: APK validation tests
+        run: python3 -m unittest discover -s tests/host -p 'test_apk_components.py' -v
 
       - uses: actions/setup-go@v7
         with:
@@ -134,13 +138,45 @@ jobs:
       - name: APK
         run: |
           scripts/build-apk.sh | tee build/apk.log
-          # Every part is in it: build-apk.sh only warns about a missing one.
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
-          NAME=iDroid-${GITHUB_REF_NAME//\//-}
-          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
-          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          # A fork can have no version tags. Check packaged components, not human warnings.
+          python3 scripts/check-apk.py build/apk/idroid.apk 2>&1 | tee -a build/apk.log
+          APK=build/apk/idroid.apk
+          PREFIX=iDroid
+          if [[ "$GITHUB_REPOSITORY" != tiann/iDroid ]]; then
+            # Changed builds use their own identity and artwork (TRADEMARKS.md).
+            PREFIX=Orchid
+            VERSION=ci-$(git rev-parse --short HEAD)
+            [[ "$GITHUB_REF" != refs/tags/* ]] || VERSION=${GITHUB_REF_NAME#v}
+            BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+            LLVM="$ANDROID_NDK/toolchains/llvm/prebuilt/$(ls "$ANDROID_NDK/toolchains/llvm/prebuilt" | head -1)"
+            CC="$LLVM/bin/aarch64-linux-android29-clang"
+            BUILTINS=$("$CC" --print-libgcc-file-name)
+            test -f "$BUILTINS"
+            PATH="$BT:$PATH" python3 scripts/build-local-test-apk.py \
+              --components-apk "$APK" --android-jar "$ANDROID_HOME/platforms/android-36/android.jar" \
+              --sysroot "$LLVM/sysroot" --builtins "$BUILTINS" --cc "$CC" --linker "$LLVM/bin/ld.lld" \
+              --aapt2 "$BT/aapt2" --d8-jar "$BT/lib/d8.jar" --fwprep build/android/fwprep \
+              --notices build/apk/assets/NOTICES.txt --keystore build/debug.keystore \
+              --version-name "$VERSION" --version-code "$(git rev-list --count HEAD)" | tee build/orchid-apk.log
+            APK="build/releases/orchid-runtime-$VERSION.apk"
+            python3 scripts/check-apk.py "$APK" 2>&1 | tee -a build/orchid-apk.log
+          fi
+          NAME=$PREFIX-${GITHUB_REF_NAME//\//-}
+          [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=$PREFIX-$(git rev-parse --short HEAD)
+          mkdir -p out && cp "$APK" "out/$NAME.apk"
           (cd out && shasum -a 256 "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk-build-diagnostics
+          path: |
+            build/apk.log
+            build/orchid-apk.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@v7
         with:
@@ -168,6 +204,8 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" out/*.apk --clobber
           else
-            gh release create "$TAG" out/*.apk --title "iDroid ${TAG#v}" --latest --generate-notes \
+            TITLE="iDroid ${TAG#v}"
+            [[ "$GITHUB_REPOSITORY" == tiann/iDroid ]] || TITLE="Orchid Runtime ${TAG#v}"
+            gh release create "$TAG" out/*.apk --title "$TITLE" --latest --generate-notes \
               --verify-tag
           fi

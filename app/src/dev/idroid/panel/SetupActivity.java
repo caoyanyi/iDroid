@@ -23,8 +23,11 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -57,6 +60,10 @@ public final class SetupActivity extends Activity {
     private ProgressBar progress;
     private TextView progressText, progressDetail;
     private String firmwareShape;
+    private EditText sourceAddress;
+    private String sourceDraft, sourceCheckMessage;
+    private FirmwareDownload sourceCheck;
+    private int sourceCheckGeneration;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -93,7 +100,10 @@ public final class SetupActivity extends Activity {
         root.addView(bar);
         setContentView(root);
 
-        if (saved != null) step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
+        if (saved != null) {
+            step = Step.valueOf(saved.getString("step", Step.WELCOME.name()));
+            sourceDraft = saved.getString("firmware-url-draft");
+        }
         else if (DownloadService.running()) step = Step.FIRMWARE;
         else if (Kernel.hasFirmware(this) && Setup.phantom(this) == Setup.Phantom.ON) step = Step.BACKGROUND;
         UpdateCheck.onLaunch(this);  // a newer release on GitHub: offered in a dialog
@@ -103,6 +113,13 @@ public final class SetupActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putString("step", step.name());
+        out.putString("firmware-url-draft", sourceDraft);
+    }
+
+    @Override
+    protected void onDestroy() {
+        cancelSourceCheck();
+        super.onDestroy();
     }
 
     @Override
@@ -136,6 +153,7 @@ public final class SetupActivity extends Activity {
     };
 
     private void go(Step s) {
+        if (s != Step.FIRMWARE) cancelSourceCheck();
         step = s;
         render();
         scroll.scrollTo(0, 0);
@@ -352,6 +370,7 @@ public final class SetupActivity extends Activity {
         String total = Setup.bytes(FirmwareDownload.TOTAL);
         text(body, getString(R.string.firmware_body, FirmwareDownload.VERSION, FirmwareDownload.BUILD,
                 FirmwareDownload.DEVICE_NAME, total), 16, WHITE);
+        firmwareSource();
         if (DownloadService.localRunning()) {
             text(body, getString(R.string.local_install), 15, WHITE);
             progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -363,16 +382,20 @@ public final class SetupActivity extends Activity {
             updateProgress();
             return;
         }
-        if (!DownloadService.running() && !FirmwareDownload.downloaded(this)
-                && FirmwareDownload.have(this) == 0 && Setup.storageOkLocal(this)) {
+        if (!DownloadService.running() && FirmwareSource.selected(this) == FirmwareSource.Kind.LOCAL) {
             if (FirmwareInstall.status.phase == FirmwareInstall.Phase.FAILED && !FirmwareDownload.downloaded(this))
                 text(body, getString(R.string.install_failed, FirmwareInstall.status.error), 15, RED);
-            button(body, getString(R.string.local_open), v -> {
+            Button choose = button(body, getString(R.string.local_open), v -> {
                 Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
                 pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 startActivityForResult(pick, 42);
             });
+            choose.setEnabled(Setup.storageOkLocal(this));
+            if (!Setup.storageOkLocal(this))
+                text(body, getString(R.string.device_storage_low, Setup.bytes(Setup.freeStorage(this)),
+                        Setup.bytes(Setup.STORAGE_NEEDED_LOCAL)), 15, RED);
             text(body, getString(R.string.local_hint), 14, GREY);
+            return;
         }
         if (FirmwareDownload.downloaded(this)) {
             // Downloaded: made into the root on this device (FirmwareInstall), which takes minutes.
@@ -422,6 +445,8 @@ public final class SetupActivity extends Activity {
         } else {
             boolean started = FirmwareDownload.have(this) > 0;
             button(body, getString(started ? R.string.firmware_resume : R.string.firmware_download), v -> {
+                if (!saveFirmwareAddress()) return;
+                cancelSourceCheck();
                 if (Build.VERSION.SDK_INT >= 33
                         && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
                     requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
@@ -432,12 +457,104 @@ public final class SetupActivity extends Activity {
         }
     }
 
+    private void firmwareSource() {
+        boolean busy = DownloadService.running();
+        FirmwareSource.Kind selected = FirmwareSource.selected(this);
+        text(body, getString(R.string.firmware_source_title), 16, WHITE);
+        RadioGroup choices = new RadioGroup(this);
+        int[] labels = {R.string.firmware_source_overseas, R.string.firmware_source_domestic, R.string.firmware_source_local};
+        for (FirmwareSource.Kind kind : FirmwareSource.Kind.values()) {
+            RadioButton radio = new RadioButton(this);
+            radio.setId(View.generateViewId());
+            radio.setText(labels[kind.ordinal()]);
+            radio.setTextColor(WHITE);
+            radio.setEnabled(!busy);
+            choices.addView(radio);
+            if (kind == selected) choices.check(radio.getId());
+        }
+        body.addView(choices, wrap(dp(8)));
+        choices.setOnCheckedChangeListener((group, id) -> {
+            if (DownloadService.running()) return;
+            int index = group.indexOfChild(group.findViewById(id));
+            if (index < 0) return;
+            cancelSourceCheck();
+            sourceCheckMessage = null;
+            FirmwareSource.select(this, FirmwareSource.Kind.values()[index]);
+            render();
+        });
+        sourceAddress = null;
+        if (selected == FirmwareSource.Kind.DOMESTIC) {
+            text(body, getString(R.string.firmware_source_domestic_hint), 14, GREY);
+            sourceAddress = new EditText(this);
+            sourceAddress.setTextColor(WHITE);
+            sourceAddress.setHintTextColor(GREY);
+            sourceAddress.setHint(R.string.firmware_source_url_hint);
+            sourceAddress.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+            sourceAddress.setText(sourceDraft == null ? FirmwareSource.customUrl(this) : sourceDraft);
+            sourceAddress.setEnabled(!busy);
+            sourceAddress.addTextChangedListener(new android.text.TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+                public void onTextChanged(CharSequence s, int start, int before, int count) { sourceDraft = s.toString(); }
+                public void afterTextChanged(android.text.Editable s) { }
+            });
+            body.addView(sourceAddress, wrap(dp(8)));
+        }
+        if (busy) text(body, getString(R.string.firmware_source_busy), 14, GREY);
+        else if (selected != FirmwareSource.Kind.LOCAL) {
+            Button check = button(body, getString(sourceCheck == null ? R.string.firmware_source_check : R.string.firmware_source_checking), v -> checkFirmwareSource());
+            check.setEnabled(sourceCheck == null);
+        }
+        if (sourceCheckMessage != null) text(body, sourceCheckMessage, 14, GREY);
+    }
+
+    private boolean saveFirmwareAddress() {
+        if (FirmwareSource.selected(this) != FirmwareSource.Kind.DOMESTIC) return true;
+        try {
+            FirmwareSource.saveUrl(this, sourceAddress == null ? FirmwareSource.customUrl(this) : sourceAddress.getText().toString());
+            return true;
+        } catch (IllegalArgumentException e) {
+            if (sourceAddress != null) sourceAddress.setError(getString(R.string.firmware_source_bad_url));
+            return false;
+        }
+    }
+
+    private void cancelSourceCheck() {
+        ++sourceCheckGeneration;
+        if (sourceCheck != null) sourceCheck.stop();
+        sourceCheck = null;
+    }
+
+    private void checkFirmwareSource() {
+        if (sourceCheck != null || DownloadService.running() || !saveFirmwareAddress()) return;
+        final int generation = ++sourceCheckGeneration;
+        final FirmwareDownload check = new FirmwareDownload(this);
+        sourceCheck = check;
+        sourceCheckMessage = null;
+        render();
+        new Thread(() -> {
+            String result;
+            try {
+                check.checkSource();
+                result = getString(R.string.firmware_source_ok);
+            } catch (java.io.IOException e) {
+                result = getString(R.string.firmware_source_failed, e.getMessage());
+            }
+            final String message = result;
+            main.post(() -> {
+                if (generation != sourceCheckGeneration || isFinishing() || isDestroyed()) return;
+                sourceCheck = null;
+                sourceCheckMessage = message;
+                if (step == Step.FIRMWARE) render();
+            });
+        }, "firmware-source-check").start();
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
                 && !DownloadService.running() && !Kernel.hasFirmware(this)
-                && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0
+                && FirmwareSource.selected(this) == FirmwareSource.Kind.LOCAL
                 && Setup.storageOkLocal(this)) {
             DownloadService.startLocal(this, data.getData());
             main.postDelayed(this::render, 100);

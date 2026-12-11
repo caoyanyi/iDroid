@@ -67,7 +67,19 @@
     <string name="vendor_hint">部分手机（小米、华为、OPPO、vivo 等）还需要在系统的应用设置中允许 iDroid 自启动和后台运行。</string>
 
     <string name="firmware_title">iOS 固件</string>
-    <string name="firmware_body">适用于 %3$s 的 iOS %1$s（%2$s），来自 Apple 的服务器：只下载 iDroid 用到的部分，共 %4$s。</string>
+    <string name="firmware_body">适用于 %3$s 的 iOS %1$s（%2$s）。所需文件共 %4$s，可选择下载源或导入对应的 IPSW。</string>
+    <string name="firmware_source_title">固件来源</string>
+    <string name="firmware_source_overseas">Apple 官方（默认）</string>
+    <string name="firmware_source_domestic">自定义下载直链</string>
+    <string name="firmware_source_local">导入 IPSW 文件</string>
+    <string name="firmware_source_domestic_hint">填写这个固件版本可用的 HTTPS 下载直链，服务器需支持断点下载。</string>
+    <string name="firmware_source_url_hint">https://…/firmware.ipsw</string>
+    <string name="firmware_source_bad_url">请填写有效的 HTTPS 下载直链。</string>
+    <string name="firmware_source_check">检测下载源</string>
+    <string name="firmware_source_checking">正在检测下载源…</string>
+    <string name="firmware_source_ok">下载源可用：固件匹配，支持断点下载。此次未下载镜像文件。</string>
+    <string name="firmware_source_failed">下载源检测失败：%1$s</string>
+    <string name="firmware_source_busy">请先暂停当前操作，再切换下载源。</string>
     <string name="firmware_installed">固件已安装。</string>
     <string name="firmware_metered">当前是计费网络（移动数据？），下载量为 %1$s。</string>
     <string name="firmware_download">下载</string>
@@ -75,7 +87,7 @@
     <string name="firmware_resume">继续</string>
     <string name="firmware_progress">%1$s / %2$s</string>
     <string name="firmware_speed">%1$s/s · 剩余约 %2$s</string>
-    <string name="firmware_connecting">正在连接 Apple…</string>
+    <string name="firmware_connecting">正在连接下载源…</string>
     <string name="firmware_waiting">连接中断，%1$d 秒后重试…</string>
     <string name="firmware_verifying">正在校验下载的文件…</string>
     <string name="firmware_paused">已暂停</string>
@@ -119,7 +131,7 @@
     <string name="local_open">打开本地 IPSW</string>
     <string name="local_install">正在从本地 IPSW 准备系统</string>
     <string name="local_cancel">取消准备</string>
-    <string name="local_hint">请选择手机本地的原始 iPhone 14 IPSW。首次安装可能仍需联网获取少量 Apple 密钥数据。</string>
+    <string name="local_hint">请先把 iPhone14,7_27.2.1_24B156_Restore.ipsw 放到手机 Download 目录，再从这里选择。App 在线下载保存的是镜像成员，不会生成完整 IPSW。首次安装可能仍需联网获取少量 Apple 密钥数据。</string>
 
 
     <!-- 设置（SettingsActivity），长按 App 图标进入。 -->

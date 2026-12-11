@@ -63,13 +63,18 @@ final class FirmwareDownload {
     static final Status status = new Status();
 
     private final Context context;
+    private final String sourceUrl;
     private volatile boolean stopped;
     private volatile HttpURLConnection current;
     private String etag;
 
     FirmwareDownload(Context c) {
         context = c.getApplicationContext();
+        sourceUrl = FirmwareSource.downloadUrl(context);
     }
+
+    /** Checks metadata and byte ranges, without downloading image members or writing files. */
+    void checkSource() throws IOException { plan(); }
 
     static File dir(Context c) {
         return new File(Kernel.home(c), "firmware");
@@ -205,6 +210,13 @@ final class FirmwareDownload {
 
     /** The members to fetch, where they are in the archive, from its end (the central directory). */
     private List<Member> plan() throws IOException {
+        try { return readPlan(); }
+        catch (IndexOutOfBoundsException | java.nio.BufferUnderflowException | IllegalArgumentException e) {
+            throw new Failed("Invalid firmware ZIP metadata", false);
+        }
+    }
+
+    private List<Member> readPlan() throws IOException {
         etag = null;
         byte[] tail = get(-1, 65536);  // also takes the archive's ETag, which later ranges are bound to
         ByteBuffer b = ByteBuffer.wrap(tail).order(ByteOrder.LITTLE_ENDIAN);
@@ -227,7 +239,8 @@ final class FirmwareDownload {
             cdSize = r.getLong(40);
             cdOffset = r.getLong(48);
         }
-        if (cdSize > (16 << 20)) throw new Failed("central directory of " + cdSize + " bytes", false);
+        if (cdSize <= 0 || cdSize > (16 << 20) || cdOffset < 0 || cdOffset > IPSW_SIZE - cdSize)
+            throw new Failed("Invalid ZIP central directory range", false);
         ByteBuffer cd = ByteBuffer.wrap(get(cdOffset, (int) cdSize)).order(ByteOrder.LITTLE_ENDIAN);
         List<Member> plan = new ArrayList<>();
         for (int p = 0; p + 46 <= cd.limit() && cd.getInt(p) == 0x02014b50; ) {
@@ -238,6 +251,8 @@ final class FirmwareDownload {
             m.size = cd.getInt(p + 24) & 0xffffffffL;
             int nameLen = cd.getShort(p + 28) & 0xffff, extraLen = cd.getShort(p + 30) & 0xffff,
                     commentLen = cd.getShort(p + 32) & 0xffff;
+            if ((long) p + 46 + nameLen + extraLen + commentLen > cd.limit())
+                throw new Failed("Truncated ZIP member", false);
             m.header = cd.getInt(p + 42) & 0xffffffffL;
             m.name = new String(cd.array(), p + 46, nameLen, StandardCharsets.UTF_8);
             // The ZIP64 extra field holds, in this order, those of the three that did not fit.
@@ -255,6 +270,8 @@ final class FirmwareDownload {
                 if (MEMBERS[i].equals(m.name)) {
                     if (m.compressedSize != SIZES[i] || (m.method != 0 && m.method != 8))
                         throw new Failed(m.name + " is not as expected", false);
+                    for (Member existing : plan)
+                        if (existing.name.equals(m.name)) throw new Failed("Duplicate firmware member", false);
                     plan.add(m);
                 }
             p += 46 + nameLen + extraLen + commentLen;
@@ -385,7 +402,16 @@ final class FirmwareDownload {
     private byte[] get(long from, int count) throws IOException {
         HttpURLConnection c = from < 0 ? open(-count, -1) : open(from, from + count - 1);
         try (InputStream in = c.getInputStream()) {
-            return readAll(in);
+            byte[] bytes = new byte[count];
+            int at = 0;
+            while (at < count) {
+                if (stopped) throw new Stopped();
+                int n = in.read(bytes, at, count - at);
+                if (n < 0) throw new IOException("Truncated HTTP range");
+                at += n;
+            }
+            if (in.read() != -1) throw new Failed("HTTP range is larger than requested", false);
+            return bytes;
         } finally {
             current = null;
             c.disconnect();
@@ -395,29 +421,62 @@ final class FirmwareDownload {
     /** A range of the archive, `from` to `to` inclusive; from < 0: the last -from bytes. */
     private HttpURLConnection open(long from, long to) throws IOException {
         if (stopped) throw new Stopped();
-        HttpURLConnection c = (HttpURLConnection) new URL(URL_IPSW).openConnection();
-        current = c;
-        c.setConnectTimeout(20000);
-        c.setReadTimeout(30000);
-        c.setRequestProperty("Accept-Encoding", "identity");
-        c.setRequestProperty("Range", from < 0 ? "bytes=" + from : "bytes=" + from + "-" + to);
-        if (etag != null) c.setRequestProperty("If-Range", etag);
-        int code = c.getResponseCode();
-        if (code != 206) {
-            c.disconnect();
-            current = null;
-            if (code == 200) throw new Failed("the firmware on Apple's server has changed", false);
-            if (code == 404 || code == 410) throw new Failed("the firmware is no longer on Apple's server (" + code + ")", false);
-            throw new IOException("HTTP " + code);
+        final String address;
+        try { address = FirmwareSource.validate(sourceUrl); }
+        catch (IllegalArgumentException e) { throw new Failed("Set a valid HTTPS firmware URL", false); }
+        if ((from >= 0 && (to < from || to >= IPSW_SIZE)) || (from < 0 && -from > IPSW_SIZE))
+            throw new Failed("Invalid archive byte range", false);
+        URL url = new URL(address);
+        for (int redirects = 0; redirects <= 5; redirects++) {
+            HttpURLConnection c = (HttpURLConnection) url.openConnection();
+            current = c;
+            try {
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(20000);
+                c.setReadTimeout(30000);
+                c.setRequestProperty("Accept-Encoding", "identity");
+                c.setRequestProperty("Range", from < 0 ? "bytes=" + from : "bytes=" + from + "-" + to);
+                if (etag != null) c.setRequestProperty("If-Range", etag);
+                int code = c.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String location = c.getHeaderField("Location");
+                    c.disconnect();
+                    current = null;
+                    if (location == null || redirects == 5) throw new Failed("Invalid firmware redirect", false);
+                    try { url = new URL(FirmwareSource.validate(new URL(url, location).toString())); }
+                    catch (IllegalArgumentException e) { throw new Failed("Firmware redirects must use HTTPS", false); }
+                    continue;
+                }
+                if (code != 206) {
+                    c.disconnect();
+                    current = null;
+                    if (code == 200) throw new Failed("The download server does not support byte ranges", false);
+                    if (code == 404 || code == 410) throw new Failed("Firmware URL is unavailable (" + code + ")", false);
+                    throw new IOException("HTTP " + code);
+                }
+                validateRange(c, from, to);
+                if (etag == null) etag = c.getHeaderField("ETag");
+                return c;
+            } catch (IOException | RuntimeException e) {
+                c.disconnect();
+                if (current == c) current = null;
+                throw e;
+            }
         }
-        // Content-Range: bytes A-B/TOTAL: the archive this build knows.
+        throw new Failed("Too many firmware redirects", false);
+    }
+
+    static void validateRange(HttpURLConnection c, long from, long to) throws IOException {
+        long start = from < 0 ? IPSW_SIZE + from : from;
+        long end = from < 0 ? IPSW_SIZE - 1 : to;
+        String expected = "bytes " + start + "-" + end + "/" + IPSW_SIZE;
         String range = c.getHeaderField("Content-Range");
-        if (range != null && range.contains("/")) {
-            String total = range.substring(range.indexOf('/') + 1).trim();
-            if (!total.equals("*") && Long.parseLong(total) != IPSW_SIZE)
-                throw new Failed("the firmware on Apple's server is not the expected one", false);
-        }
-        if (etag == null) etag = c.getHeaderField("ETag");
-        return c;
+        if (range == null || !expected.equalsIgnoreCase(range.trim()))
+            throw new Failed("Wrong firmware size or HTTP Content-Range", false);
+        long length = c.getContentLengthLong();
+        if (length >= 0 && length != end - start + 1) throw new Failed("Wrong HTTP range length", false);
+        String encoding = c.getContentEncoding();
+        if (encoding != null && !encoding.equalsIgnoreCase("identity"))
+            throw new Failed("Compressed HTTP range is not supported", false);
     }
 }

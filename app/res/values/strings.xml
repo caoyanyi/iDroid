@@ -69,7 +69,19 @@
     <string name="vendor_hint">On some phones (Xiaomi, Huawei, OPPO, vivo…) also allow iDroid to auto-start and to run in the background in the system\'s app settings.</string>
 
     <string name="firmware_title">iOS firmware</string>
-    <string name="firmware_body">iOS %1$s (%2$s) for %3$s, from Apple\'s servers: %4$s to download, only the parts iDroid uses.</string>
+    <string name="firmware_body">iOS %1$s (%2$s) for %3$s. The required files total %4$s. Choose a download source or import the matching IPSW.</string>
+    <string name="firmware_source_title">Firmware source</string>
+    <string name="firmware_source_overseas">Apple official (default)</string>
+    <string name="firmware_source_domestic">Custom download URL</string>
+    <string name="firmware_source_local">Import an IPSW file</string>
+    <string name="firmware_source_domestic_hint">Enter a working HTTPS direct link for this exact firmware. The server must support byte ranges.</string>
+    <string name="firmware_source_url_hint">https://…/firmware.ipsw</string>
+    <string name="firmware_source_bad_url">Enter a valid HTTPS download URL.</string>
+    <string name="firmware_source_check">Check source</string>
+    <string name="firmware_source_checking">Checking source…</string>
+    <string name="firmware_source_ok">Source available: firmware matches and byte ranges work. No image files were downloaded.</string>
+    <string name="firmware_source_failed">Source check failed: %1$s</string>
+    <string name="firmware_source_busy">Pause the current operation before changing source.</string>
     <string name="firmware_installed">The firmware is installed.</string>
     <string name="firmware_metered">This is a metered connection (mobile data?). The download is %1$s.</string>
     <string name="firmware_download">Download</string>
@@ -77,7 +89,7 @@
     <string name="firmware_resume">Continue</string>
     <string name="firmware_progress">%1$s of %2$s</string>
     <string name="firmware_speed">%1$s/s · about %2$s left</string>
-    <string name="firmware_connecting">Connecting to Apple…</string>
+    <string name="firmware_connecting">Connecting to the download source…</string>
     <string name="firmware_waiting">The connection was lost. Trying again in %1$d s…</string>
     <string name="firmware_verifying">Checking the download…</string>
     <string name="firmware_paused">Paused</string>
@@ -121,7 +133,7 @@
     <string name="local_open">Open local IPSW</string>
     <string name="local_install">Preparing from local IPSW</string>
     <string name="local_cancel">Cancel preparation</string>
-    <string name="local_hint">Select the original iPhone 14 IPSW from local storage. Small Apple key requests may still be needed.</string>
+    <string name="local_hint">Put iPhone14,7_27.2.1_24B156_Restore.ipsw in the phone Download folder, then select it here. The app download stores image members, not a complete IPSW. Small Apple key requests may still be needed.</string>
 
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->

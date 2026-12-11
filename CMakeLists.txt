@@ -10,8 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
                     -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
-add_executable(ikernel
-  kernel/main.cpp
+set(IKERNEL_COMMON_SOURCES
   kernel/log.cpp
   kernel/darwin.cpp
   kernel/vm.cpp
@@ -43,5 +42,11 @@ add_executable(ikernel
   kernel/threads.cpp
   kernel/kevent.cpp
 )
+add_executable(ikernel kernel/main.cpp ${IKERNEL_COMMON_SOURCES})
 target_include_directories(ikernel PRIVATE kernel)
 target_link_options(ikernel PRIVATE -static)
+
+# Firmware-free regression for the IPC table and its MIG reply, on the device.
+add_executable(portrefs EXCLUDE_FROM_ALL tests/host/portrefs.cpp ${IKERNEL_COMMON_SOURCES})
+target_include_directories(portrefs PRIVATE kernel)
+target_link_options(portrefs PRIVATE -static)

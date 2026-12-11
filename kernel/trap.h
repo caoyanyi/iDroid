@@ -36,6 +36,7 @@ void dispatch(ucontext_t* uc);
 
 // Implemented per family.
 Sys bsd(Ctx& c, int num, const uint64_t* a);
+bool net_call(int num, const uint64_t* a, Sys* out);
 uint64_t mach(Ctx& c, int num, const uint64_t* a);
 
 // In a forked child: forget the parent's psynch mutex handoffs.

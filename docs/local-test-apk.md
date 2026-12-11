@@ -3,7 +3,7 @@
 2026-12-11：源码已同步上游 `6a92751`，并重新编译内核和固件准备器。图形组件、
 音频及 guest 守护进程取自同一提交的官方 CI 构建，包含新的 DNS 桥接。
 
-当前构建：`0.3-ace6t-test5`，versionCode 7，包名 `dev.orchid.runtime`。
+已真机验证的普通构建：`0.3-ace6t-test5`，versionCode 7，包名 `dev.orchid.runtime`。
 输出在 `build/releases/orchid-runtime-0.3-ace6t-test5.apk`，同目录有 SHA-256 和构建信息。
 APK SHA-256：`47329df0ee566cdaf3a455fd5c56b9d37395ed5b3257fb5f7bbe305509b5eaaa`。
 
@@ -60,6 +60,13 @@ Apple 账号登录和 App Store 安装尚不可用；临时恢复认证服务的
 登录功能已修复，不记录错误消息正文，也不修改认证或证书验证。
 该构建显示为“Orchid 诊断版”。关闭诊断可使用未加此选项的同签名普通构建覆盖更新，
 保留数据；设备上启用的认证服务配置与此日志选项相互独立。
+
+已准备 `0.3-ace6t-test6` / versionCode 8，开启上述诊断模式，文件为
+`build/releases/orchid-runtime-0.3-ace6t-test6.apk`。完整打包、签名、对齐与组件检查通过，
+证书与本地 test5 一致，可用作覆盖更新。SHA-256：
+`07133d9a6d8ce660bedbac78f511cb42ea813f45e63c4a3e5a7fca0fed226a3a`。
+此包使用优化内核，源码对应 `143aae8`；准备完成时 USB 已断开，尚未更新到手机，
+不能把它称为登录修复版。
 
 ## GitHub Actions 构建
 

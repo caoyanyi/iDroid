@@ -111,3 +111,19 @@ CFNetwork 和默认 TLS 验证，向同一批认证站点发送 HEAD：
 
 本轮原始诊断文件在忽略目录 `build/device-test-20261211/`，服务备份在其中的
 `account-diagnostic/before/`。这些文件含固件配置及设备信息，不应提交到 Git。
+
+## 后续登录现场与诊断构建
+
+再次连接后确认：当前操作在 Orchid，八项服务配置仍在；官方 iDroid 没有运行。
+用户在邮箱后仍不能进入密码页，并再次反馈“验证失败”。采样到 Preferences、
+appleaccountd、akd、adid 的等待堆栈，默认日志没有给出 NSError 的错误域和错误码。
+其中 Preferences 的同步等待属于 AnimationKit，不能当作认证服务阻塞的证据。
+
+随后加入默认关闭的 `--guest-errors` 通道，只对列出的程序启用诊断环境，并抑制
+非结构化 stdio 正文、崩溃字符串及通用寄存器内容。通过主机和 Android 原生隐私回归，
+以及应用 UID 下真实 guest 的 write/writev/pwrite 集成测试；已验证合成的邮箱、口令和
+令牌正文不会出现在诊断输出中，普通模式和 GPU 环境哨兵保持原行为。优化构建中的
+测试目标显式保留断言，防止 RelWithDebInfo 将回归检查去掉。
+
+同签名 test6 诊断 APK 已打包并通过完整性检查；准备覆盖安装时 USB 又断开，因此
+尚未升级手机、尚未采集本次认证的实际错误码。设备原有认证服务配置没有撤回。

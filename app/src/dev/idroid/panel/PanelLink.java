@@ -38,7 +38,7 @@ final class PanelLink {
     }
 
     private final Listener listener;
-    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>(256);
     private volatile boolean running = true;
     private volatile Socket socket;
     private long touchTime;  // the time the server has for the touches that follow
@@ -55,14 +55,15 @@ final class PanelLink {
         writer.start();
     }
 
-    void stop() {
+    synchronized void stop() {
         running = false;
         Socket s = socket;
         if (s != null) {
             try { s.close(); } catch (IOException ignored) { }
         }
-        reader.interrupt();
-        writer.interrupt();
+        if (reader != null) reader.interrupt();
+        if (writer != null) writer.interrupt();
+        outgoing.clear();
     }
 
     /**
@@ -86,7 +87,12 @@ final class PanelLink {
     }
 
     private void send(ByteBuffer packet) {
-        if (socket != null) outgoing.offer(packet.array());
+        Socket s = socket;
+        if (s != null && !outgoing.offer(packet.array())) {
+            // Never accumulate stale touches while iOS restarts. A reconnect cancels all
+            // fingers at the server; dropping just an UP could leave one held forever.
+            try { s.close(); } catch (IOException ignored) { }
+        }
     }
 
     private void readLoop() {
@@ -97,6 +103,7 @@ final class PanelLink {
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
                 s.setTcpNoDelay(true);
                 synchronized (this) {  // a new server has no time for the touches yet
+                    if (!running) return;
                     outgoing.clear();
                     touchTime = 0;
                     socket = s;
@@ -140,9 +147,10 @@ final class PanelLink {
 
     private void writeLoop() {
         while (running) {
+            Socket s = null;
             try {
                 byte[] packet = outgoing.take();
-                Socket s = socket;
+                s = socket;
                 if (s == null) continue;
                 OutputStream out = s.getOutputStream();
                 out.write(packet);
@@ -150,7 +158,8 @@ final class PanelLink {
             } catch (InterruptedException e) {
                 return;
             } catch (IOException e) {
-                // The reader notices the broken connection and reconnects.
+                // Wake a reader blocked in readFully, so it can reconnect after a restart.
+                if (s != null) try { s.close(); } catch (IOException ignored) { }
             }
         }
     }

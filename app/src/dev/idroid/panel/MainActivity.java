@@ -32,6 +32,7 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 30 && !shouldRehideSystemBarsApi30()) return;
         applyImmersiveMode();
     };
+    private int startGeneration;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -67,17 +68,17 @@ public final class MainActivity extends Activity {
         Installer.handle(this, intent);
     }
 
-    /** A back with no gesture to follow: nothing on iOS; with no iOS on the panel, out of the app. */
+    /** Buttons and callbacks without motion still perform iOS's left-edge back swipe. */
     private void backWithoutGesture() {
-        if (!panel.showsIos()) moveTaskToBack(true);
+        if (panel != null && panel.backStart(0, panel.getHeight() * 0.5f)) panel.backEnd(true);
+        else moveTaskToBack(true);
     }
 
     /**
      * Android's back gesture from the left edge is iOS's, as it happens: the system tells how
      * the finger moves from the moment it takes the gesture, and the panel's finger moves with
-     * it (PanelView.backStart). One from the right edge (iOS has none there) and a back with
-     * no gesture (the button, which gets onBackInvoked alone) are backWithoutGesture: nothing,
-     * or with no iOS on the panel, out of the app.
+     * it (PanelView.backStart). Right-edge gestures are mirrored into that same left-edge
+     * swipe; buttons synthesize one. With no iOS on the panel, back leaves the app.
      */
     @android.annotation.TargetApi(34)
     private void followBackGestures() {
@@ -87,13 +88,14 @@ public final class MainActivity extends Activity {
 
                     @Override
                     public void onBackStarted(BackEvent e) {
-                        // iOS has no back from the right edge: that one ends in backWithoutGesture.
-                        following = e.getSwipeEdge() != BackEvent.EDGE_RIGHT && panel.backStart(e.getTouchX(), e.getTouchY());
+                        // Both Android edges perform iOS's left-edge navigation.
+                        following = panel.backStart(0, e.getTouchY());
                     }
 
                     @Override
                     public void onBackProgressed(BackEvent e) {
-                        if (following) panel.backMove(e.getTouchX(), e.getTouchY());
+                        if (following) panel.backMove(e.getSwipeEdge() == BackEvent.EDGE_RIGHT
+                                ? panel.getWidth() - e.getTouchX() : e.getTouchX(), e.getTouchY());
                     }
 
                     @Override
@@ -231,15 +233,20 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (panel == null) return;  // SetupActivity is replacing this activity
+        final int generation = ++startGeneration;
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {  // (it looks for a running system over the network first)
             boolean first = Setup.firstBoot(app);  // before the boot: it makes what tells
             Kernel.State state = Kernel.boot(app);
-            homeReady.start();  // after the boot: a new one has removed what the last said
-            if (state == Kernel.State.FAILED)
-                panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
-            else if (first)
-                panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+            runOnUiThread(() -> {
+                if (generation != startGeneration || isFinishing()) return;
+                homeReady.start();  // a stopped activity must not start a new observer
+                if (state == Kernel.State.FAILED)
+                    panel.setStatus(app.getString(R.string.status_failed), app.getString(R.string.status_failed_detail));
+                else if (first)
+                    panel.setStatus(app.getString(R.string.status_first_boot), app.getString(R.string.status_first_boot_detail));
+            });
         }, "boot").start();
         link.start();
         sound = new AudioLink();
@@ -248,11 +255,14 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
-        sound.stop();
-        link.stop();
-        homeReady.stop();
-        link = new PanelLink(panel);
-        panel.setLink(link);
+        ++startGeneration;
+        if (sound != null) sound.stop();
+        if (link != null) link.stop();
+        if (homeReady != null) homeReady.stop();
+        if (panel != null) {
+            link = new PanelLink(panel);
+            panel.setLink(link);
+        }
         super.onStop();
     }
 }

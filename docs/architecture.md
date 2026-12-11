@@ -86,8 +86,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   large as fits when aspect ratios differ). There are no on-screen hardware buttons:
   Android's volume keys map to iOS's volume keys, and with no lock screen the side button
   does not lock (tapping wakes the panel if iOS turns it off). Edge swipes forward directly
-  to iOS (Home, Control Center); Android briefly overlays system bars when a swipe starts at
-  an edge.
+  to iOS (Home, Control Center). The panel leaves space below Android's notification edge
+  and above its mandatory Home area: start iOS gestures at the guest's on-screen edges.
+  Android Back from either side, or the Back button, supplies an iOS left-edge back swipe
+  while the guest is visible. Side exclusions are cleared while iOS is unavailable.
 - **Audio (`AudioLink.java`).** Plays speaker audio from the audio link through an Android
   `AudioTrack` while the app is on screen. iOS controls its own volume with the volume keys,
   and Android's media volume scales on top.

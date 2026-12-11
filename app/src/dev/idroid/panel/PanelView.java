@@ -22,7 +22,6 @@ import android.view.Window;
 import android.view.WindowManager;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -64,6 +63,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private static final long QUIET_MS = 300, MOVING_MS = 1500, NO_FRAMES_MS = 3000;
 
     private final Object lock = new Object();
+    private int topGestureInset, bottomGestureInset;  // Android's notification / Home gesture areas
+    private final AtomicBoolean drawPosted = new AtomicBoolean();
     private Bitmap frame;              // guarded by lock
     private boolean surfaceReady;      // guarded by lock
     private volatile boolean panelOn = true;
@@ -75,7 +76,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private long readyAt, framesAtReady, framesSeen, lastFrameAt, firstFrameAt;
     private long linkFrames;           // guarded by lock: the ones the link brought
     private final RectF screen = new RectF();
-    private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
+    private int exclusionWidth, exclusionHeight, exclusionTop;  // main thread: last exclusion bounds
     private float exclusionDensity;
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
     private final AtomicBoolean exclusionRefreshQueued = new AtomicBoolean();
@@ -107,6 +108,28 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         textPaint.setColor(Color.LTGRAY);
         textPaint.setTextAlign(Paint.Align.CENTER);
         java.util.Arrays.fill(pointerOfFinger, -1);
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            setOnApplyWindowInsetsListener((view, insets) -> {
+                // Android owns the physical notification and Home edges. Keep the guest's
+                // corresponding edges inside the app, with room to start its own gestures.
+                int bottom = android.os.Build.VERSION.SDK_INT >= 30
+                        ? insets.getInsets(android.view.WindowInsets.Type.mandatorySystemGestures()).bottom
+                        : insets.getMandatorySystemGestureInsets().bottom;
+                int top = android.os.Build.VERSION.SDK_INT >= 30
+                        ? insets.getInsetsIgnoringVisibility(android.view.WindowInsets.Type.statusBars()
+                                | android.view.WindowInsets.Type.displayCutout()).top
+                        : insets.getStableInsetTop();
+                if (bottom > 0) bottom += Math.round(12 * getResources().getDisplayMetrics().density);
+                if (top > 0) top += Math.round(8 * getResources().getDisplayMetrics().density);
+                if (bottomGestureInset != bottom || topGestureInset != top) {
+                    topGestureInset = top;
+                    bottomGestureInset = bottom;
+                    layoutScreen(getWidth(), getHeight());
+                    draw();
+                }
+                return insets;
+            });
+        }
     }
 
     /** What the screen says while there is no picture. */
@@ -140,12 +163,14 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * Excludes the middle 200 dp of the left and right edges (Android's per-edge cap) from
+     * Excludes the middle 200 dp of the left edge (Android's per-edge cap) from
      * system Back gestures while iOS is showing, and clears exclusions while iOS is unavailable
      * so Android Back still exits the task during boot, sleep, or disconnect.
+     * Right-edge system gestures use MainActivity's mirrored iOS back swipe.
      */
     @android.annotation.TargetApi(29)
     private void updateGestureExclusion(int width, int height) {
+        height = Math.max(0, height - topGestureInset - bottomGestureInset);
         if (!showsIos()) {
             if (exclusionActive || exclusionWidth != 0) {
                 exclusionActive = false;
@@ -156,7 +181,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         if (width <= 0 || height <= 0) return;
         float density = getResources().getDisplayMetrics().density;
-        if (exclusionActive && width == exclusionWidth && height == exclusionHeight
+        if (exclusionActive && width == exclusionWidth && height == exclusionHeight && exclusionTop == topGestureInset
                 && density == exclusionDensity) return;
         int exclW = Math.min(width / 2, (int) Math.ceil(GESTURE_EXCLUSION_WIDTH_DP * density));
         int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
@@ -164,15 +189,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         exclusionActive = true;
         exclusionWidth = width;
         exclusionHeight = height;
+        exclusionTop = topGestureInset;
         exclusionDensity = density;
-        int exclTop = (height - exclH) / 2;
-        setSystemGestureExclusionRects(Arrays.asList(
-                new Rect(0, exclTop, exclW, exclTop + exclH),
-                new Rect(width - exclW, exclTop, width, exclTop + exclH)));
+        int exclTop = topGestureInset + (height - exclH) / 2;
+        setSystemGestureExclusionRects(Collections.singletonList(new Rect(0, exclTop, exclW, exclTop + exclH)));
     }
 
     @Override
     public void surfaceCreated(SurfaceHolder holder) {
+        requestApplyInsets();
         synchronized (lock) {
             surfaceReady = true;
             downSince = SystemClock.uptimeMillis();  // nobody saw how long it has been down
@@ -196,20 +221,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         synchronized (lock) {
             surfaceReady = false;
         }
+        refreshGestureExclusion();
     }
 
     /** The panel's rectangle: as large as fits, in the middle. */
     private void layoutScreen(int width, int height) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            post(() -> layoutScreen(getWidth(), getHeight()));
+            return;
+        }
+        int availableHeight = Math.max(0, height - topGestureInset - bottomGestureInset);
         float aspect = DEFAULT_ASPECT;
         synchronized (lock) {
             if (frame != null) aspect = (float) frame.getWidth() / frame.getHeight();
         }
-        float w = Math.min(width, height * aspect), h = w / aspect;
-        float left = (width - w) / 2, top = (height - h) / 2;
+        float w = Math.min(width, availableHeight * aspect), h = w / aspect;
+        float left = (width - w) / 2, top = topGestureInset + (availableHeight - h) / 2;
         synchronized (lock) {
             screen.set(left, top, left + w, top + h);
         }
         placeLayer();
+        refreshGestureExclusion();
     }
 
     /** Where the GPU's own pictures go, when the host sends those (DisplayLink), and how much they show. */
@@ -228,6 +260,15 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     private void draw() {
+        // Surface callbacks run on the UI thread. Never wait for the surface from a link
+        // reader while holding lock: surfaceDestroyed may need that same lock to finish.
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (drawPosted.compareAndSet(false, true)) post(() -> {
+                drawPosted.set(false);
+                draw();
+            });
+            return;
+        }
         float alpha;
         synchronized (lock) {
             if (!surfaceReady) return;
@@ -531,7 +572,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     boolean showsIos() {
         if (link == null || !panelOn || waking) return false;
         synchronized (lock) {
-            return connected && splashStart == 0;
+            return surfaceReady && connected && splashStart == 0 && screen.width() > 0 && screen.height() > 0;
         }
     }
 

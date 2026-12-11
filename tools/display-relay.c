@@ -40,7 +40,9 @@ static int carry(int from, int to) {
   iov.iov_len = (size_t)n;
   msg.msg_flags = 0;
   ssize_t sent;
-  do sent = sendmsg(to, &msg, MSG_NOSIGNAL);
+  // Do not wait on one direction while the other direction needs forwarding to
+  // unblock it. A full queue ends the session; the host reconnects and resends handles.
+  do sent = sendmsg(to, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
   while (sent < 0 && errno == EINTR);
   for (struct cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;

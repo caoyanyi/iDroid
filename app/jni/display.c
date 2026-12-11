@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "../../kernel/display_link.h"
+#include "../../kernel/display_send.h"
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "iDroid", __VA_ARGS__)
 
@@ -81,13 +82,13 @@ static void set_rate(ASurfaceTransaction* t) {
 
 static void send_released(int fd, uint32_t seq) {
   struct DisplayPacket p = {kDisplayReleased, seq, 0, 0, 0};
-  send(fd, &p, sizeof p, MSG_NOSIGNAL);
+  display_reply(fd, &p);
 }
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, 0, 0, 0};
-  send(g_client, &p, sizeof p, MSG_NOSIGNAL);
+  display_reply(g_client, &p);
 }
 
 // A transaction's end: the frame it replaced is off the screen once its release fence

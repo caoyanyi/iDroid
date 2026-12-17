@@ -21,7 +21,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGE = "dev.orchid.runtime"
 VERSION = "0.3-ace6t-test5"
-ACCOUNT_ERROR_PROGRAMS = "Preferences,akd,adid,appleaccountd,appleidsetupd,accountsd,amsaccountsd,appstored,itunesstored"
+ACCOUNT_ERROR_PROGRAMS = "Preferences,akd,adid,appleaccountd,appleidsetupd,accountsd,amsaccountsd,appstored,itunesstored,securityd"
 
 
 def version_name(value):

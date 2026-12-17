@@ -35,6 +35,7 @@
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
+#include "guest_errors.h"
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
@@ -4010,7 +4011,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
         // that only unwraps as the class it was wrapped for.
         uint32_t env[2] = {kWrappedKeyMagic, scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0};
-        if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
+        if (inband_out < 8 + inband.size()) {
+          guest_errors_keychain_error(selector, kIOReturnNoSpace, nullptr, 0,
+                                      scalars.size() > 1 ? static_cast<int64_t>(scalars[1]) : -1);
+          out.ret = kIOReturnNoSpace;
+          return true;
+        }
         inband_out = static_cast<uint32_t>(8 + inband.size());
         obytes.resize(inband_out);
         memcpy(obytes.data(), env, 8);
@@ -4024,6 +4030,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband.size() <= 8 || env[0] != kWrappedKeyMagic || env[1] != cls_wanted ||
             inband_out < inband.size() - 8) {
           out.ret = kIOReturnBadArgument;  // not a key wrapped here, or for another class
+          guest_errors_keychain_error(selector, out.ret, nullptr, 0, cls_wanted);
           return true;
         }
         inband_out = static_cast<uint32_t>(inband.size() - 8);
@@ -4049,16 +4056,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
         if (async) {
           out.ret = kIOReturnUnsupported;
+          guest_errors_keychain_error(selector, out.ret, inband.data(), inband.size());
           return true;
         }
         if (scalars.size() != 1 || inband.empty() || scalar_out != 0) {
           out.ret = kIOReturnBadArgument;
+          guest_errors_keychain_error(selector, out.ret, inband.data(), inband.size());
           return true;
         }
         std::vector<uint8_t> resp;
         int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
                                         reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
         if (r) {
+          guest_errors_keychain_error(selector, r, inband.data(), inband.size());
           ILOG(kMissing, "AppleKeyStore ref_key -> %#x (in %zu)", r, inband.size());
           out.ret = r;
           return true;
@@ -4066,14 +4076,17 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (ool_out) {
           if (!ool_addr) {
             out.ret = kIOReturnBadArgument;
+            guest_errors_keychain_error(selector, out.ret, inband.data(), inband.size());
             return true;
           }
           if (resp.size() > ool_out) {
             out.ret = kIOReturnNoSpace;
+            guest_errors_keychain_error(selector, out.ret, inband.data(), inband.size());
             return true;
           }
           if (!resp.empty() && !trap::copy_out(ool_addr, resp.data(), resp.size())) {
             out.ret = kIOReturnBadArgument;
+            guest_errors_keychain_error(selector, out.ret, inband.data(), inband.size());
             return true;
           }
           ool_written = resp.size();

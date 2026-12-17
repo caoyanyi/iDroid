@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "log.h"
+#include "aks.h"
 #include "vm.h"
 
 namespace idroid {
@@ -174,6 +175,34 @@ void guest_errors_reset() { g_buffers[0] = {}; g_buffers[1] = {}; g_observed = f
 void guest_errors_program(const char* path) { g_active = guest_errors_for(path); guest_errors_reset(); }
 bool guest_errors_active() { return g_active; }
 bool guest_errors_handles(int fd) { return g_active && (fd == 1 || fd == 2); }
+
+void guest_errors_keychain_error(uint32_t selector, int32_t result, const void* request,
+                                size_t size, int64_t key_class) {
+  if (!g_active || !result) return;
+  auto bounded = [](int64_t value) { return value >= 0 && value <= 31 ? static_cast<int>(value) : -1; };
+  const char* operation = selector == 11 ? "unwrap" : selector == 10 ? "wrap" : "other";
+  int type = -1, cls = bounded(key_class);
+  if (selector == 43 && request && size) {
+    aks::DerView req{static_cast<const uint8_t*>(request), size}, op, value;
+    if (aks::dict_find(req, "o", op) && aks::read_exact_tlv(op, aks::kTagUtf8, value)) {
+      for (const char* known : {"oc", "oe", "ow", "od", "ouw", "ocwe", "ocww", "odel"})
+        if (aks::str_eq(value, known)) { operation = known; break; }
+    }
+    int64_t number;
+    if (aks::dict_find(req, "kt", value) && aks::read_int(value, number)) type = bounded(number);
+    if (aks::dict_find(req, "bc", value) && aks::read_int(value, number)) cls = bounded(number);
+    if (aks::dict_find(req, "rk", value)) {
+      aks::ParsedRefKey key;
+      int32_t status = aks::parse_ref_key_blob(value, key);
+      if (!status || status == aks::kReturnUnsupported) {
+        type = bounded(key.key_type);
+        cls = bounded(key.key_class);
+      }
+    }
+  }
+  logf("ikernel: guest-key-error program=%s host-pid=%d selector=%u op=%s key-type=%d key-class=%d result=%#x",
+       program(), getpid(), selector, operation, type, cls, static_cast<uint32_t>(result));
+}
 
 ssize_t guest_errors_write(int fd, const void* bytes, size_t size) {
   if (!guest_errors_handles(fd)) { errno = EBADF; return -1; }

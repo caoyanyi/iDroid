@@ -11,6 +11,7 @@
 #include <string>
 #include "../../kernel/guest_errors.h"
 #include "../../kernel/log.h"
+#include "../../kernel/aks.h"
 
 namespace idroid { char g_exe_path[1024] = "/Applications/Preferences.app/Preferences"; }
 
@@ -121,6 +122,36 @@ int main() {
   assert(guest_errors_writev(2, reinterpret_cast<iovec*>(inaccessible), 1) == -1 && errno == EFAULT);
   assert(mprotect(inaccessible, page, PROT_READ | PROT_WRITE) == 0);
   assert(munmap(memory, size) == 0);
+
+  clear();
+  const char secret[] = "password=fixture-only token=fixture-token";
+  guest_errors_keychain_error(43, static_cast<int32_t>(0xe00002c7), secret, sizeof secret);
+  assert(output().find("selector=43") != std::string::npos);
+  assert(output().find("result=0xe00002c7") != std::string::npos);
+  assert(output().find("fixture") == std::string::npos && output().find("password") == std::string::npos);
+  clear();
+  std::vector<uint8_t> operation, type, cls, payload, request;
+  aks::write_utf8(operation, "oc");
+  aks::write_int(type, 1);
+  aks::write_int(cls, 6);
+  aks::write_octet(payload, reinterpret_cast<const uint8_t*>(secret), sizeof secret);
+  aks::write_dict(request, {aks::make_dict_entry("o", operation.data(), operation.size()),
+                           aks::make_dict_entry("kt", type.data(), type.size()),
+                           aks::make_dict_entry("bc", cls.data(), cls.size()),
+                           aks::make_dict_entry("d", payload.data(), payload.size())});
+  guest_errors_keychain_error(43, static_cast<int32_t>(0xe00002c7), request.data(), request.size());
+  assert(output().find("op=oc key-type=1 key-class=6") != std::string::npos);
+  assert(output().find("fixture") == std::string::npos && output().find("password") == std::string::npos);
+  clear();
+  guest_errors_keychain_error(11, -1, nullptr, 0, 0x123456789);
+  assert(output().find("key-class=-1") != std::string::npos);
+  assert(output().find("4886718345") == std::string::npos);
+  clear();
+  guest_errors_keychain_error(43, 0, secret, sizeof secret);
+  assert(output().empty());
+  guest_errors_program("/sbin/launchd");
+  guest_errors_keychain_error(43, -1, reinterpret_cast<void*>(1), 4096);
+  assert(output().empty());
   close(kLogFd);
   puts("done: scoped guest errors, redaction, fragmentation, iovecs and EFAULT");
 }

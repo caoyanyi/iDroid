@@ -187,6 +187,13 @@ host scripts. To add a new patch to the shared cache:
 
 ## Scoped guest error diagnostics
 
+In diagnostic mode, failed AppleKeyStore wrap/unwrap and reference-key calls also emit
+`guest-key-error` records. They contain only the selected program, selector, a known
+operation name, bounded key type/protection class numbers, and the return code. Request
+bodies, key blobs and plaintext are excluded. Include `securityd` in `--guest-errors`
+to observe its failures; the account diagnostic APK includes it. A successful operation
+or a process outside the selected set emits no such record.
+
 For an account operation whose UI reports only a generic failure, use this instead of
 raw trap logging:
 

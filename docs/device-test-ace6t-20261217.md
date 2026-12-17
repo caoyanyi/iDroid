@@ -6,17 +6,91 @@
 
 ## 已安装版本
 
-最终安装 `0.9-ace6t-test8` / versionCode 10，显示为 Orchid 诊断版，源码为 `0c522b1`。
-内核以当前源码重新编译；GPU、音频、guest 守护进程等组件来自上游 `f3c5dd0` 的 beta
+断开设备前最后安装的是回退图形组件的 `0.9-ace6t-test10` / versionCode 12，显示为
+Orchid 诊断版。账号诊断内核对应 `0c522b1`；APK 记录的源码基点为 `88ec29d`，并包含
+当时尚未提交的手势实验。手势改动现已移到独立工作区，不进入后续定位测试包。
+GPU、音频、guest 守护进程等组件来自上游 `f3c5dd0` 的 beta
 APK，整包 SHA-256 与 GitHub release asset 的 digest 一致。固件准备器包含本轮服务
 配置保留改动 `1591937`。
 
-- 本地 APK：`build/releases/orchid-runtime-0.9-ace6t-test8.apk`。
-- APK SHA-256：`1c90ddf9d5e36afdd69a3d4640f43f5ff165dd39799d35e1067deb3ce321c7ac`。
+- 本地 APK：`build/releases/orchid-runtime-0.9-ace6t-test10.apk`。
+- APK SHA-256：`0fbf6b701f88326f84b531958ac4c8530dc330b83929cf4c6e62040a2fa2c130`。
 - 上游组件 APK SHA-256：`8a2849792d3169f20ec5cbf5c0138e52092af4c2336b35e3f20137df239bc8c9`。
 
-安装、签名、对齐、CRC 和组件检查通过；GPU 显示链持续发送并释放帧，用户能够进入
-iOS 的账号登录页面。未将本轮结果解释为全部应用、网络或图形场景通过。
+test8 时已观察到 GPU 显示链持续发送并释放帧，用户能够进入 iOS 的账号登录页面。
+test10 覆盖安装和启动成功，已核对设备上的主 Metal 包恢复为原组件的相同字节。
+尚无回退后浏览器、权限提示、壁纸均恢复的完整真机结论。
+
+## 优先事项与设备断开后的进度
+
+用户将 Apple 账号、App Store、相机和定位列为首要事项，并授权在设备和 shell
+断开后继续离线处理。最后检查 ADB 已无设备；没有安装断开后生成的任何候选版本。
+
+| 项目 | 当前证据与限制 |
+| --- | --- |
+| Apple 账号 | 仍失败，见下面的受限错误码记录；没有确认有效的修复。 |
+| App Store | 尚未验证可正常使用，不能把恢复服务登记解释为可登录、下载或运行应用。 |
+| 相机 | 确认 `cameracaptured` 缺少 Metal selector 导致崩溃；源码补丁已导出，完整重建及真机复测待完成。 |
+| 定位 | Android 精确/粗略定位均已授权，系统定位开启，guest helper 及启用标记存在；新增 provider 回退与乱序过滤，真机效果待验证。 |
+
+离线定位改动为 `a041b97`：同时独立订阅 fused、GPS 和 network，一个 provider
+失败时继续其他来源，并按原始单调时间戳丢弃迟到的定位。相同时间戳只接收精度改善。
+Java 单元检查及 51 项 Python 主机测试通过；没有记录或伪造设备坐标。
+
+定位候选包使用原匹配 GPU 组件，不包含尚未重建的相机补丁；名称为
+`0.9-ace6t-test11-location` / versionCode 13。独立后台构建的命令、状态和日志写在
+`build/device-test-20261217/offline/`，用于 shell 断开后保留进度。该包不能称为相机、
+账号或应用商店修复版。
+
+该定位包已完成构建，签名、对齐、CRC 和新组件检查通过；15 项 GPU 组件条目与原匹配
+APK 逐项一致，证书仍为设备原安装所用的测试证书。APK SHA-256 为
+`9754068700f7bf4b611fe3cec0d25a3fd6688467777bab13e87e02d6355707fa`，尚未安装。
+
+另已启动有 90 分钟上限的独立后台任务，跟进源码 `324c983` 的
+[云端 APK 构建](https://github.com/caoyanyi/iDroid/actions/runs/50034734108)。它仅在
+对应 iOS 构建成功且公开 artifact 的 SHA-256 与 GitHub 元数据一致时，取重建的 Metal
+包生成同签名 `0.9-ace6t-test12-camera-location` / versionCode 14 候选，不自动安装。
+工作状态为 `offline/camera-job.json`，日志为 `offline/camera-build.log`；路径均相对于
+上述忽略目录。无产物、失败或等待超时会记录原因，不视为完成真机修复。
+
+## test9 图形回归及回退
+
+用户确认浏览器白屏、权限提示内容不可见、壁纸缺失等明显恶化始于 test9。
+该版本给项目自己的 Metal 包添加了测试兼容模块；模块使用 `dynamic_lookup` 链接，
+却没有动态库加载声明。隔离 guest 加载探针明确返回
+`missing LC_LOAD_DYLIB (must link with at least libSystem.dylib)`，因此整个 Metal
+包无法加载。test9 为有缺陷版本，不应再次安装。
+
+随后已同签名覆盖安装 test10，并恢复原匹配的主 Metal 包。修正系统库链接的模块和
+完整测试包曾在独立 scratch 的 guest 进程中加载成功，但这仅证明加载成功，没有
+证明相机像素转换或其他图形场景正常。最终源码方案不增加该模块或二进制加载依赖。
+
+`62fa2eb` 为 APK 检查增加了 guest Mach-O 加载声明校验，并在本地签名前执行。
+实际 test9 APK 会被拒绝；原匹配组件 APK 与 test10 通过。这项检查不验证系统库的
+完整解析、签名、shader 或画面结果，不能代替 guest 加载和真机渲染测试。
+
+## 相机崩溃的源码修复候选
+
+后置相机复现日志反复报告：
+
+```text
+NSInvalidArgumentException:
+-[RgfxRenderCommandEncoder setViewportTransformEnabled:]: unrecognized selector
+```
+
+Android Camera2 后置流正常打开，随后 guest 服务崩溃，流关闭并重新打开。观察到的
+异常来自 NV12 到 BGRA 的 Core Image 像素转换链，不能据此归咎于 Camera2 HAL。
+
+reims-vgpu 已有对应的 wire serializer、decoder 和 host command；缺少的是 Objective-C
+入口。`324c983` 导出的 `bundle-forward-the-viewport-transform-selector.patch` 将 BOOL
+参数转发到现有命令，更新 protocol census，并加入 selector 到 wire 的回归测试。
+它保留现有 host 对关闭 viewport transform 的拒绝策略，不把所有请求静默当作启用。
+复现调用的 BOOL 尚未捕获，故补齐入口也不能保证没有后续拒绝或转换错误。
+
+源码 series 导出及重新比对通过。当前 Linux 主机没有 Xcode / iOS SDK，native bundle
+测试未运行；完整图形组件重建交由上述云端构建，实时结果保存在后台任务状态中。
+设备已断开，合成图像和实际相机验证均待完成。
+不提交相机画面、固件、项目二进制或签名密钥。
 
 ## 升级配置
 

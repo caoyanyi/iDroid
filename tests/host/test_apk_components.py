@@ -5,6 +5,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import subprocess
+import struct
 import sys
 import unittest
 import warnings
@@ -25,6 +26,18 @@ checker = module("check_apk", "scripts/check-apk.py")
 packager = module("local_test_apk", "scripts/build-local-test-apk.py")
 
 
+def guest_library(linked=True, filetype=8):
+    dependency = b"/usr/lib/libSystem.B.dylib\0"
+    length = (24 + len(dependency) + 7) & ~7
+    command = struct.pack("<6I", 0xc, length, 24, 0, 0, 0) + dependency
+    command += bytes(length - len(command))
+    if not linked:
+        # A flat-namespace image can still carry its own install name, which is not
+        # a dependency. This was the test9 module's loader failure.
+        command = struct.pack("<I", 0xd) + command[4:]
+    return struct.pack("<8I", 0xfeedfacf, 0x100000c, 0, filetype, 1, len(command), 0, 0) + command
+
+
 class CompleteAPKTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -37,7 +50,8 @@ class CompleteAPKTest(unittest.TestCase):
                 archive.writestr(checker.WIRE_PREFIX + wire_version, b"")
             for name in checker.REQUIRED_FILES:
                 if name != omit:
-                    archive.writestr(name, b"" if name == empty else b"component")
+                    content = guest_library() if name.endswith("/reims-graphics") else b"component"
+                    archive.writestr(name, b"" if name == empty else content)
 
     def test_complete_apk_needs_no_git_metadata(self):
         self.write()
@@ -108,6 +122,51 @@ class CompleteAPKTest(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     packager.version_name(value)
+
+    def test_dependency_free_compatibility_module_is_rejected(self):
+        self.write()
+        with zipfile.ZipFile(self.apk, "a") as archive:
+            archive.writestr("assets/daemons/viewport-compat.dylib", guest_library(False, 6))
+        with self.assertRaisesRegex(ValueError, "viewport-compat.dylib.*no dynamic library dependencies"):
+            checker.check_apk(self.apk)
+
+    def test_linked_compatibility_module_is_accepted(self):
+        self.write()
+        with zipfile.ZipFile(self.apk, "a") as archive:
+            archive.writestr("assets/daemons/viewport-compat.dylib", guest_library(True, 6))
+        checker.check_apk(self.apk)
+
+    def test_malformed_dependency_is_rejected(self):
+        data = bytearray(guest_library())
+        struct.pack_into("<I", data, 40, len(data))
+        with self.assertRaisesRegex(ValueError, "name offset"):
+            checker.check_guest_library(data, "bundle")
+
+    def test_unterminated_dependency_is_rejected(self):
+        data = guest_library().replace(b"\0", b"x")
+        original = guest_library()
+        data = original[:56] + data[56:]
+        with self.assertRaisesRegex(ValueError, "dependency name"):
+            checker.check_guest_library(data, "bundle")
+
+    def test_truncated_load_command_is_rejected(self):
+        data = guest_library()[:-1]
+        with self.assertRaisesRegex(ValueError, "bounds"):
+            checker.check_guest_library(data, "bundle")
+
+    def test_universal_bundle_requires_each_slice_to_load(self):
+        for valid in (False, True):
+            first, second = guest_library(), guest_library(valid)
+            # A single bad architecture must not be accepted because another works.
+            header = struct.pack(">12I", 0xcafebabe, 2,
+                                 0x100000c, 0, 48, len(first), 0,
+                                 0x1000007, 3, 48 + len(first), len(second), 0)
+            with self.subTest(valid=valid):
+                if valid:
+                    checker.check_guest_library(header + first + second, "universal bundle")
+                else:
+                    with self.assertRaisesRegex(ValueError, "slice 1.*no dynamic library dependencies"):
+                        checker.check_guest_library(header + first + second, "universal bundle")
 
     def test_missing_explicit_keystore_does_not_generate_a_new_identity(self):
         missing = Path(self.directory.name) / "missing.keystore"

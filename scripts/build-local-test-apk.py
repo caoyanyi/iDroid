@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -246,6 +247,8 @@ def main():
                      "GPU host/library, audio driver and guest installer are retained from the supplied component APK.\n"
                      "The firmware preparer is rebuilt from the current workspace with local IPSW support.\n"
                      "Upstream network, battery and WebKit updates require matching components and device validation.\n")
+    # Check components and guest library load declarations before signing a release file.
+    run(sys.executable, ROOT / "scripts/check-apk.py", stage / "base.apk")
     keystore = args.keystore
     if not keystore.exists():
         keystore.parent.mkdir(parents=True, exist_ok=True)

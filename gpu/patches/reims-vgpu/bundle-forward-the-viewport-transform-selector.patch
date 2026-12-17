@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ethan <ethan.cao@webpowerx.com>
+Date: Thu, 17 Dec 2026 18:42:19 +0800
+Subject: [PATCH] bundle: forward the viewport transform selector
+
+Core Image pixel transfer in iOS 27.2.1 sends setViewportTransformEnabled: to the render encoder. The missing selector raises NSInvalidArgumentException in cameracaptured, repeatedly closing the Android camera stream.
+
+Forward both BOOL values through the existing wire serializer and decoder. Keep the Vulkan host policy, including its refusal to disable the transform. Record the selector as implemented and exercise its Objective-C routing and ordered wire payloads, including repeated values.
+
+Validation: diff checks pass. Native bundle tests, iOS bundle rebuild and a camera confirmation run require Xcode and the disconnected Android device; they have not run on this Linux host.
+
+Upstream-Status: Pending
+Signed-off-by: Ethan <ethan.cao@webpowerx.com>
+---
+ guest/bundle/src/RgfxCommandObjects.mm  |  7 +++++
+ guest/bundle/tests/protocol_members.txt |  2 +-
+ guest/bundle/tests/protocol_tests.mm    | 38 +++++++++++++++++++++++++
+ 3 files changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index b912eefce9d4e0984ca1022aad92f861f6b89323..2bc3dc05fd1fdf2d0b3621401cbdb49be477a4bf 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -4532,6 +4532,13 @@ RGFX_LOG_UNRECOGNIZED
+ 	_enc->renderSetViewport(viewport.originX, viewport.originY, viewport.width, viewport.height,
+ 	                        viewport.znear, viewport.zfar);
+ }
++// iOS 27.2.1's Core Image pixel-transfer path sends this selector to cameracaptured's
++// encoder (observed on iDroid). Carry both values through the existing wire command;
++// the host decides whether it can disable the transform.
++- (void)setViewportTransformEnabled:(BOOL)enabled
++{
++	_enc->renderSetViewportTransformEnabled(enabled);
++}
+ - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
+ {
+ 	std::vector<RgfxViewportElem> elems(count);
+diff --git a/guest/bundle/tests/protocol_members.txt b/guest/bundle/tests/protocol_members.txt
+index 2b431c5012ca7ca1cfff19b9a4e00c0184156536..a42240ec928cca2e72abdb18c45fc46489b752e6 100644
+--- a/guest/bundle/tests/protocol_members.txt
++++ b/guest/bundle/tests/protocol_members.txt
+@@ -1811,7 +1811,7 @@ setTransformFeedbackState: absent %spi-neither
+ setTriangleFrontFillMode:backFillMode: absent %spi-neither
+ setVertexAmplificationMode:value: unsupported a vertex amplification mode
+ setVertexSamplerState:lodMinClamp:lodMaxClamp:lodBias:atIndex: absent %spi-neither
+-setViewportTransformEnabled: absent %spi-neither
++setViewportTransformEnabled: implemented
+ useResidencySet: partial %x86-residency
+ useResidencySets:count: partial %x86-residency
+ useResourceGroup:usage:stages: absent %spi-neither
+diff --git a/guest/bundle/tests/protocol_tests.mm b/guest/bundle/tests/protocol_tests.mm
+index 32c3f4100926341808137e642c623cef7bb4ed9c..13668690ea727892c4bae2b803a2f2fe379396f5 100644
+--- a/guest/bundle/tests/protocol_tests.mm
++++ b/guest/bundle/tests/protocol_tests.mm
+@@ -2557,6 +2557,43 @@ void test_color_attachment_mapping_pass()
+ 	} // @autoreleasepool
+ }
+ 
++// Core Image's iOS pixel transfer sends the viewport-transform SPI. Both values must reach
++// the host unchanged, including repeated values: no guest-side assumption about its support.
++void test_viewport_transform_enabled()
++{
++	QueueFixture fx;
++	@autoreleasepool {
++	RgfxTexture *target = shapeTexture(
++	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++	                                                       width:64
++	                                                      height:64
++	                                                   mipmapped:NO],
++	    0x42);
++	id<MTLCommandBuffer> cb = [fx.queue commandBuffer];
++	id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:onePass(target)];
++	const SEL selector = @selector(setViewportTransformEnabled:);
++	CHECK([renc respondsToSelector:selector]);
++	for (BOOL enabled : {YES, NO, YES, YES})
++		((void (*)(id, SEL, BOOL))objc_msgSend)(renc, selector, enabled);
++	[renc endEncoding];
++	[cb commit];
++	uint64_t seqno = 0;
++	const std::vector<Op> ops = fx.nextOps(&seqno);
++	const uint32_t expected[] = {1, 0, 1, 1};
++	for (size_t i = 0; i < 4; i++) {
++		const Op *op = findOp(ops, RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED, i);
++		CHECK(op != nullptr);
++		if (op != nullptr) {
++			CHECK(op->body.size() == sizeof(RgfxOpSetViewportTransformEnabled));
++			const auto body = op->as<RgfxOpSetViewportTransformEnabled>();
++			CHECK(body.enabled == expected[i] && body.reserved_04 == 0);
++		}
++	}
++	CHECK(findOp(ops, RGFX_OP_RENDER_SET_VIEWPORT_TRANSFORM_ENABLED, 4) == nullptr);
++	fx.complete(cb, seqno);
++	}
++}
++
+ // The members of features the device answers NO for do nothing on the wire: a nil or default
+ // argument is exact and not logged; any other use is logged once.
+ void test_encoders_unsupported()
+@@ -4525,6 +4562,7 @@ void rgfxProtocolTests(const char *self)
+ 	test_visibility_result_buffer();
+ 	test_rasterization_rate_map_pass();
+ 	test_color_attachment_mapping_pass();
++	test_viewport_transform_enabled();
+ 	test_encoders_unsupported();
+ 	test_command_buffer_and_queue_members();
+ 	test_texture_members();

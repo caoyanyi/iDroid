@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/blacktop/go-plist"
 )
@@ -739,10 +740,106 @@ func ownJobs(root string, lds map[string]any) bool {
 	return changed
 }
 
+// Explicit developer overrides remain on demand, without restoring eager firmware jobs.
+// The original cache supplies the job; no daemon definition is bundled with fwprep.
+func keepLaunchdServices(root string, labels []string) error {
+	if len(labels) == 0 {
+		return nil
+	}
+	read := func(path string) (map[string]any, error) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(b, &doc); err != nil {
+			return nil, err
+		}
+		if doc == nil {
+			return nil, fmt.Errorf("empty plist: %s", path)
+		}
+		return doc, nil
+	}
+	xpc := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	disabledPath := filepath.Join(root, "private/var/db/com.apple.xpc.launchd/disabled.plist")
+	original, err := read(xpc + ".orig")
+	if err != nil {
+		return err
+	}
+	current, err := read(xpc)
+	if err != nil {
+		return err
+	}
+	disabled, err := read(disabledPath)
+	if err != nil {
+		return err
+	}
+	jobs, ok := current["LaunchDaemons"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("launchd cache has no job dictionary")
+	}
+	source, ok := original["LaunchDaemons"].(map[string]any)
+	if !ok {
+		return fmt.Errorf("original launchd cache has no job dictionary")
+	}
+	selected := map[string]map[string]any{}
+	for _, label := range labels {
+		matches := 0
+		for key, raw := range source {
+			job, ok := raw.(map[string]any)
+			if !ok || job["Label"] != label {
+				continue
+			}
+			matches++
+			copy := make(map[string]any, len(job))
+			for name, value := range job {
+				copy[name] = value
+			}
+			delete(copy, "RunAtLoad")
+			delete(copy, "KeepAlive")
+			delete(copy, "LaunchEvents")
+			selected[key] = copy
+		}
+		if matches != 1 {
+			return fmt.Errorf("service %q has %d original jobs", label, matches)
+		}
+	}
+	cacheChanged, disabledChanged := false, false
+	for key, job := range selected {
+		if !reflect.DeepEqual(jobs[key], job) {
+			jobs[key] = job
+			cacheChanged = true
+		}
+		label := job["Label"].(string)
+		if _, exists := disabled[label]; exists {
+			delete(disabled, label)
+			disabledChanged = true
+		}
+	}
+	if cacheChanged {
+		b, err := plist.Marshal(current, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomic(xpc, b); err != nil {
+			return err
+		}
+	}
+	if disabledChanged {
+		b, err := plist.MarshalIndent(disabled, plist.XMLFormat, "\t")
+		if err != nil {
+			return err
+		}
+		return writeFileAtomic(disabledPath, b)
+	}
+	return nil
+}
+
 func jobCmd(args []string) error {
 	fl := flag.NewFlagSet("job", flag.ExitOnError)
 	root := fl.String("root", "", "the root")
 	packages := fl.Bool("packages", false, "register the launch daemons of the rootless bootstrap's packages")
+	keep := fl.String("keep-services", "", "explicit on-demand service labels, separated by commas or whitespace")
 	fl.Parse(args)
 	if *root == "" || fl.NArg() != 0 {
 		usage()
@@ -752,6 +849,9 @@ func jobCmd(args []string) error {
 	// job (after cache repairs, which may re-prune launchd from .orig), and the login
 	// background and password hint for older roots.
 	if isMac(*root) {
+		if strings.TrimSpace(*keep) != "" {
+			return fmt.Errorf("keep-services is supported only for iOS-family firmware")
+		}
 		if err := refreshMacLaunchd(*root); err != nil {
 			return err
 		}
@@ -805,6 +905,9 @@ func jobCmd(args []string) error {
 	}
 	if stageErr != nil || jobErr != nil || packagesErr != nil {
 		return errors.Join(packagesErr, stageErr, jobErr)
+	}
+	if err := keepLaunchdServices(*root, strings.Fields(strings.ReplaceAll(*keep, ",", " "))); err != nil {
+		return err
 	}
 	if err := refreshCachePatches(*root); err != nil {
 		return err

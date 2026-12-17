@@ -16,6 +16,77 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func TestKeepLaunchdServices(t *testing.T) {
+	root := t.TempDir()
+	xpc := filepath.Join(root, "System/Library/xpc")
+	dir := filepath.Join(root, "private/var/db/com.apple.xpc.launchd")
+	for _, path := range []string{xpc, dir} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := "/System/Library/LaunchDaemons/test.kept.plist"
+	job := map[string]any{"Label": "test.kept", "Program": "/test", "RunAtLoad": true,
+		"KeepAlive": true, "LaunchEvents": map[string]any{"event": true},
+		"MachServices": map[string]any{"test.service": true}}
+	if err := writePlist(filepath.Join(xpc, "launchd.plist.orig"), map[string]any{
+		"LaunchDaemons": map[string]any{key: job}}); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(xpc, "launchd.plist")
+	disabled := filepath.Join(dir, "disabled.plist")
+	if err := writePlist(cache, map[string]any{"LaunchDaemons": map[string]any{
+		"other": map[string]any{"Label": "test.other"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(disabled, map[string]any{"test.kept": true, "test.other": true}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(cache)
+	if err := keepLaunchdServices(root, nil); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := os.ReadFile(cache); !bytes.Equal(before, after) {
+		t.Fatal("default changed the cache")
+	}
+	if err := keepLaunchdServices(root, []string{"test.missing"}); err == nil {
+		t.Fatal("accepted unknown service")
+	}
+	if after, _ := os.ReadFile(cache); !bytes.Equal(before, after) {
+		t.Fatal("invalid override changed the cache")
+	}
+	for range 2 {
+		if err := keepLaunchdServices(root, []string{"test.kept"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got map[string]any
+	b, _ := os.ReadFile(cache)
+	if _, err := plist.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	jobs := got["LaunchDaemons"].(map[string]any)
+	kept := jobs[key].(map[string]any)
+	if len(jobs) != 2 || kept["Program"] != "/test" || kept["MachServices"] == nil {
+		t.Fatal("lost the selected service or an unrelated job")
+	}
+	for _, name := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, ok := kept[name]; ok {
+			t.Fatalf("kept eager startup key %s", name)
+		}
+	}
+	b, _ = os.ReadFile(disabled)
+	if _, err := plist.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["test.kept"]; ok {
+		t.Fatal("selected service remains disabled")
+	}
+	if got["test.other"] != true {
+		t.Fatal("changed an unrelated disabled override")
+	}
+}
+
 func TestPreferMacLoginJPEG(t *testing.T) {
 	root := t.TempDir()
 	const aerial = "/System/Library/Wallpapers/.default/DefaultAerial"

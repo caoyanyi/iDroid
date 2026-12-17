@@ -151,6 +151,14 @@ tools/panel.py listen out.wav 10
 
 ## Data volume & shared cache updates
 
+For explicit iOS-family device test configurations, `files/fwprep-keep-services` (under the selected
+device's home) may list launchd service labels, one per line or comma-separated. The app
+passes them to `fwprep job -keep-services` at each boot, after the normal migration.
+Only named jobs from the firmware's original cache are restored, on demand; eager startup
+keys are removed. Other jobs and disabled overrides keep the normal update behavior.
+Without this file the defaults apply. Remove a label and reboot to restore its default
+policy. Keep this device-only configuration out of Git.
+
 ### Data volume (`scripts/prepare-data.sh`)
 
 Run automatically by `run.sh`, `boot.sh`, and `demo.sh`, `scripts/prepare-data.sh` invokes

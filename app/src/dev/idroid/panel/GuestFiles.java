@@ -214,6 +214,16 @@ final class GuestFiles {
             }
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
+            File keptServices = new File(root.getParentFile(), "fwprep-keep-services");
+            if (keptServices.isFile()) {
+                if (keptServices.length() > 65536) throw new IOException("Service override file is too large");
+                String labels = new String(java.nio.file.Files.readAllBytes(keptServices.toPath()),
+                        java.nio.charset.StandardCharsets.UTF_8).trim();
+                if (!labels.isEmpty()) {
+                    command.add("-keep-services");
+                    command.add(labels);
+                }
+            }
             if (packages) command.add("-packages");
             Process p = new ProcessBuilder(command)
                     .redirectErrorStream(true)

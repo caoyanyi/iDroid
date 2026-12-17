@@ -19,7 +19,7 @@ import java.nio.ByteOrder;
 
 /**
  * Where the phone is, for iOS's Location Services: Android's LocationManager (the fused
- * provider where there is one, else GPS and the network's) gives fixes, and each goes to
+ * provider where there is one, plus GPS and the network's) gives fixes, and each goes to
  * ikernel as an 'IDLC' record over the battery link (kernel/hostlink.h, kernel/sensors.h).
  * In iOS, idroid-location (guest/location) hands the latest to locationd as its simulated
  * location, which CLLocationManager in every app then reports.
@@ -35,6 +35,7 @@ final class LocationLink {
     private static final String ASKED = "location-asked";  // the "panel" preferences' key
 
     private static LocationListener listener;
+    private static final LocationFixOrder order = new LocationFixOrder();
 
     private LocationLink() {}
 
@@ -80,13 +81,15 @@ final class LocationLink {
             public void onProviderDisabled(String provider) {}
         };
         boolean any = false;
-        try {
-            // The fused provider (Android 12) is GPS and the networks together; else each.
-            String[] providers = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER)
-                    ? new String[] {LocationManager.FUSED_PROVIDER}
-                    : new String[] {LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER};
-            Location best = null;
-            for (String p : providers) {
+        // An available fused provider can still be disabled or supply no fixes. Request the
+        // standard providers too, independently, and order all samples by their real age.
+        String[] providers = Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER)
+                ? new String[] {LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER,
+                        LocationManager.NETWORK_PROVIDER}
+                : new String[] {LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER};
+        Location best = null;
+        for (String p : providers) {
+            try {
                 if (!lm.getAllProviders().contains(p)) continue;
                 lm.requestLocationUpdates(p, INTERVAL_MS, 0f, l, Looper.getMainLooper());
                 any = true;
@@ -95,11 +98,11 @@ final class LocationLink {
                 // wall clock, which may have been set since).
                 if (known != null && (best == null || known.getElapsedRealtimeNanos() > best.getElapsedRealtimeNanos()))
                     best = known;
+            } catch (SecurityException | IllegalArgumentException e) {
+                Log.w(TAG, "location provider unavailable: " + p, e);
             }
-            if (best != null) send(app, best);  // something at once, until the first fresh fix
-        } catch (SecurityException | IllegalArgumentException e) {
-            Log.w(TAG, "no location updates", e);
         }
+        if (best != null) send(app, best);
         if (any) listener = l;
     }
 
@@ -112,12 +115,15 @@ final class LocationLink {
 
     private static void send(Context app, Location loc) {
         if (loc == null) return;
+        float accuracy = loc.hasAccuracy() && Float.isFinite(loc.getAccuracy()) && loc.getAccuracy() > 0
+                ? loc.getAccuracy() : 65f;
+        if (!order.accept(loc.getElapsedRealtimeNanos(), accuracy)) return;
         ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(MAGIC);
         b.putDouble(loc.getLatitude());
         b.putDouble(loc.getLongitude());
         b.putFloat(loc.hasAltitude() ? (float) loc.getAltitude() : Float.NaN);
-        b.putFloat(loc.hasAccuracy() && loc.getAccuracy() > 0 ? loc.getAccuracy() : 65f);
+        b.putFloat(accuracy);
         b.putFloat(Build.VERSION.SDK_INT >= 26 && loc.hasVerticalAccuracy() ? loc.getVerticalAccuracyMeters() : -1f);
         b.putFloat(loc.hasSpeed() ? loc.getSpeed() : -1f);
         b.putFloat(loc.hasBearing() ? loc.getBearing() : -1f);

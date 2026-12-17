@@ -8,9 +8,11 @@ Developer and technical documentation for iDroid.
   preparation (`fwprep`), and the panel/audio links work, plus the full repository layout.
 - [Building & staging](building.md) — build toolchains, building every component, deploying
   from a computer (`scripts/demo.sh`), and host-side `work/` firmware paths.
-- [Development & debugging](development.md) — `IDROID_TARGET` (`shell` vs `app`), running
-  tests, `ikernel` CLI options, `tools/panel.py`, `fwprep data`/`cache` workflows, and
-  common debugging pitfalls.
+- [Development & debugging](development.md) — `IDROID_TARGET` (`shell`, `app` or
+  `local`), running tests, `ikernel` CLI options, `tools/panel.py`, `fwprep data`/`cache`
+  workflows, and common debugging pitfalls.
+- [PACGA without a signal](pacga.md) — how `ikernel` rewrites the shared cache's trapping
+  `pacga` to stubs on cores without pointer authentication.
 - [GPU engineering notes](gpu/README.md) — deep-dive investigations and Vulkan driver
   workarounds (for GPU architecture, build, tests, and benchmarks, see
   [gpu/README.md](../gpu/README.md)).

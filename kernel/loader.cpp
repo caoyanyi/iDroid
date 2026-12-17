@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "loader.h"
+#include "identity.h"
+#include "isa_compat.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -11,14 +13,20 @@
 
 #include <algorithm>
 #include <alloca.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <utility>
 #include <vector>
 
+#include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
+#include "isa_compat.h"
 #include "log.h"
+#include "memobj.h"
+#include "macho.h"
+#include "pacga.h"
 #include "path.h"
 #include "signals.h"
 #include "trap.h"
@@ -27,6 +35,7 @@
 namespace idroid::loader {
 
 SharedCache g_cache;
+uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
 
 namespace {
 
@@ -47,6 +56,25 @@ struct WrMap {
 };
 
 char g_cache_dir[256];
+
+// The cache's executable mappings, and the regions next to them that hold PACGA stubs
+// (reserve_pacga_regions). Inherited across fork and kept across exec with the cache.
+constexpr int kMaxExecMaps = 192;
+constexpr int kMaxPacgaRegions = 64;
+vm::Range g_exec_maps[kMaxExecMaps];
+int g_nexec_maps;
+pacga::Region g_pacga_regions[kMaxPacgaRegions];
+int g_npacga_regions;
+vm::Range g_pacga_keep;  // code that checks its own bytes: never rewritten
+uint64_t g_pacga_sites;
+std::atomic_flag g_pacga_lock = ATOMIC_FLAG_INIT;
+
+// The cache's main file as the guest names it: in g_cache_dir, wherever that is.
+const char* cache_guest_path() {
+  static char p[320];
+  snprintf(p, sizeof p, "%s/dyld_shared_cache_arm64e", g_cache_dir);
+  return p;
+}
 char g_wr_files[kMaxWrFiles][path::kMax];
 int g_nwr_files = 0;
 WrMap g_wr_maps[kMaxWrMaps];
@@ -54,6 +82,23 @@ int g_nwr_maps = 0;
 vm::Range g_ro_ranges[kMaxRoRanges];
 int g_nro_ranges = 0;
 bool g_cache_ready = false;
+// An exec can cross a --gpu-only or --gpu-not boundary. The inherited
+// read-only mappings then have the wrong CAMetalContextCreate implementation.
+bool g_cache_metal = false;
+bool needs_metal() {
+  if (!gpu::present()) return false;
+  // In an apps-only iOS boot, backboardd keeps the software renderer while
+  // applications and wallpaper extensions still need CAMetalContextCreate.
+  if (gpu::restricted() || (identity::ios() && gpu::kept_from("backboardd")))
+    return !gpu::kept_from_here();
+  return true;
+}
+// A process excluded with --gpu-not has no accelerator even when the
+// window server uses Metal. Its private app patches must not cross exec.
+bool g_cache_cpu_apps = false;
+bool needs_cpu_apps() {
+  return identity::phone() && (!gpu::present() || gpu::kept_from_here());
+}
 bool g_cache_overflow = false;
 
 template <typename T>
@@ -62,6 +107,9 @@ T rd(const uint8_t* p) {
   memcpy(&v, p, sizeof v);
   return v;
 }
+
+uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3]; }
+uint64_t be64(const uint8_t* p) { return (uint64_t(be32(p)) << 32) | be32(p + 4); }
 
 bool is_cache_file(const char* name) {
   static const char kPrefix[] = "dyld_shared_cache_arm64e";
@@ -103,6 +151,9 @@ void map_cache_file(const char* host_path, bool first) {
                    MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(cm.file_off));
     if (r == MAP_FAILED) fatal("map %s @%#llx: %s", host_path, (unsigned long long)cm.addr, strerror(errno));
     vm::mark(cm.addr, cm.size, true);
+    memobj::bump_maps_gen();
+    if ((cm.init_prot & 4) && g_nexec_maps < kMaxExecMaps)
+      g_exec_maps[g_nexec_maps++] = {cm.addr, cm.addr + cm.size};
     if (first && (!g_cache.base || cm.addr < g_cache.base)) g_cache.base = cm.addr;
     if ((cm.addr & (vm::kPage - 1)) || (cm.size & (vm::kPage - 1))) {
       g_cache_overflow = true;
@@ -165,16 +216,17 @@ void make_dynamic_region(const char* guest_dir) {
   uint32_t objid[2] = {static_cast<uint32_t>(g_cache.ino), static_cast<uint32_t>(g_cache.ino >> 32)};
   memcpy(p + 16, fsid, 8);
   memcpy(p + 24, objid, 8);
+  // The OS cryptex's path is empty where the cache is on the System volume (watchOS).
+  static const char kCryptex[] = "/System/Cryptexes/OS";
+  bool cryptex = strncmp(guest_dir, kCryptex, sizeof kCryptex - 1) == 0;
   uint32_t cryptex_off = 80;
   memcpy(p + 32, &cryptex_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cryptex_off), "/System/Cryptexes/OS");
+  strcpy(reinterpret_cast<char*>(p + cryptex_off), cryptex ? kCryptex : "");
   uint32_t cache_off = 256;
   memcpy(p + 36, &cache_off, 4);
-  strcpy(reinterpret_cast<char*>(p + cache_off),
-         "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+  strcpy(reinterpret_cast<char*>(p + cache_off), cache_guest_path());
   mprotect(p, len, PROT_READ);
-  register_file(g_cache.dev, g_cache.ino, "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
-  (void)guest_dir;
+  register_file(g_cache.dev, g_cache.ino, cache_guest_path());
 }
 
 // Where there is a GPU, the window server composites with Metal as it does on a phone:
@@ -199,6 +251,133 @@ void restore_metal_compositor() {
   for (const Word& w : kWords)
     if (*reinterpret_cast<uint32_t*>(w.addr) != w.original && !vm::write_code(w.addr, &w.original, 4))
       fatal("cache code at %#llx: %s", (unsigned long long)w.addr, strerror(errno));
+}
+
+// The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
+// window server's two, and the face gallery left empty): fwprep wrote what its patches
+// replaced into a file beside the cache when it prepared this firmware (restoreFile in
+// tools/fwprep/cache.go: "uuid HEX", then "ADDRESS WORD" a line), and those words go back, in
+// this process's copy of the pages. Nothing of the firmware is in ikernel for it. The file
+// must be this cache's, by the UUID in the cache's header; a root without one (prepared
+// before fwprep kept it) stays as it is, drawn on the CPU. Where the window server is kept
+// from the GPU (--gpu-not backboardd: a GPU that draws for the apps alone), the words are
+// those of fwprep's second file, which has all but the window server's (appsRestoreFile).
+// With software compositing, idroid-cpu supplies this cache's fallbacks;
+// for a phone process without Metal, idroid-cpu-apps supplies app fallbacks.
+// Their terminators keep a short read from installing a partial overlay.
+void apply_cache_words(const char* host_dir, const char* file) {
+  char p[path::kMax];
+  snprintf(p, sizeof p, "%s/%s", host_dir, file);
+  int fd = open(p, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno != ENOENT) logf("ikernel: cannot open %s", p);
+    return;
+  }
+  char text[4096];
+  ssize_t n = read(fd, text, sizeof text - 1);
+  close(fd);
+  if (n < 38 || n == sizeof(text) - 1 || memchr(text, 0, n)) return;
+  if (strcmp(file, "idroid-cpu") == 0 || strcmp(file, "idroid-cpu-apps") == 0) {
+    if (memcmp(text + n - 4, "end\n", 4) != 0) return;
+    n -= 4;
+  }
+  text[n] = 0;
+  static const char kHex[] = "0123456789abcdef";
+  char uuid[40] = "uuid ";
+  for (int i = 0; i < 16; i++) {
+    uuid[5 + 2 * i] = kHex[g_cache.uuid[i] >> 4];
+    uuid[6 + 2 * i] = kHex[g_cache.uuid[i] & 15];
+  }
+  uuid[37] = '\n';
+  uuid[38] = 0;
+  if (strncmp(text, uuid, 38) != 0) {
+    logf("ikernel: %s is another cache's: ignored", p);
+    return;
+  }
+  struct Word { uint64_t addr; uint32_t word; };
+  Word words[64];
+  int count = 0;
+  for (char* line = text + 38; *line;) {
+    if (count == 64) return;
+    char* end;
+    uint64_t addr = strtoull(line, &end, 16);
+    if (end == line || *end != ' ') return;
+    char* word = end + 1;
+    uint64_t w = strtoull(word, &end, 16);
+    if (end == word || (*end != '\n' && *end != 0) || w > 0xFFFFFFFFull) return;
+    if (!vm::range_in_guest(addr, 4) || (addr & 3)) {
+      logf("ikernel: %s names %#llx, which is not the cache's code: nothing restored", p,
+           (unsigned long long)addr);
+      return;
+    }
+    words[count++] = {addr, static_cast<uint32_t>(w)};
+    line = *end ? end + 1 : end;
+  }
+  for (int i = 0; i < count; i++)
+    if (*reinterpret_cast<uint32_t*>(words[i].addr) != words[i].word &&
+        !vm::write_code(words[i].addr, &words[i].word, 4))
+      fatal("cache code at %#llx: %s", (unsigned long long)words[i].addr, strerror(errno));
+  logf("ikernel: %d cache words applied (%s)", count, p);
+}
+
+// Every iPhone's counter runs at 24 MHz, and the firmware's audio libraries were built
+// knowing it: they turn mach_absolute_time() into seconds with a constant, 1/24000000, where
+// other code asks mach_timebase_info. Where the guest's clock has another rate (the host's
+// counter: 13, 19.2, 24, 38.4 or 1000 MHz) the two disagree. The haptic synthesizer takes its own
+// time from the constant and an event's from the timebase: at 13 MHz every event is in its
+// future, and none ever plays. The constants, literals each library keeps one of, get the
+// clock's rate, in this process's copy of the pages (its children inherit it). The addresses
+// are the known cache's, the literals of these values that the code next to them converts a
+// time with; where one holds another value the cache is another, and none is touched. Not a
+// patch of fwprep's (codePatches): the value is the device's that runs the system, and a
+// cache may be prepared on another machine.
+void set_counter_rate() {
+  constexpr double kPhoneRate = 24000000.0;
+  const double rate = static_cast<double>(commpage::frequency());
+  if (rate == kPhoneRate) return;
+  static const uint64_t kSecondsPerTick[] = {
+      0x19F1C62F0,  // AudioToolboxCore
+      0x1B2551B70,  // AudioToolbox (the haptic server and its synthesizer)
+      0x1C1260F88,  // AVFAudio
+      0x206EEF170,  // libAudioDSP
+      0x20DB734B0,  // PHASE
+      0x2265294A8,  // libEmbeddedSystemAUs
+      0x22BEA84B8,  // CoreAudio
+      0x22C2318F8,  // VoiceProcessor
+      0x22C306EC0,  // CoreHaptics
+      0x24BC61C90,  // CoreMIDI
+      0x2833A3D10,  // GameControllerServer
+      0x2C69B7320,  // libAudioDSPCore
+  };
+  static const uint64_t kTicksPerSecond[] = {
+      0x19F1C5EF0,  // AudioToolboxCore
+      0x1B2551A20,  // AudioToolbox
+      0x1C1260F90,  // AVFAudio
+      0x206EEFDD0,  // libAudioDSP
+      0x2070822E8,  // AudioDSPGraph
+      0x20DB73500,  // PHASE
+      0x226528FE8,  // libEmbeddedSystemAUs
+      0x22BEA82F8,  // CoreAudio
+      0x22C231B98,  // VoiceProcessor
+      0x2C0DB7CD8,  // caulk
+  };
+  auto holds = [](uint64_t addr, double v) {
+    return vm::range_in_guest(addr, sizeof v) && !vm::is_free(addr, sizeof v) &&
+           memcmp(reinterpret_cast<void*>(addr), &v, sizeof v) == 0;
+  };
+  bool known = true;
+  for (uint64_t a : kSecondsPerTick) known = known && holds(a, 1 / kPhoneRate);
+  for (uint64_t a : kTicksPerSecond) known = known && holds(a, kPhoneRate);
+  if (!known) {
+    logf("ikernel: the cache's audio libraries are not the ones known: their clock stays at 24 MHz");
+    return;
+  }
+  auto put = [](uint64_t addr, double v) {
+    if (!vm::write_code(addr, &v, sizeof v))
+      fatal("cache constant at %#llx: %s", (unsigned long long)addr, strerror(errno));
+  };
+  for (uint64_t a : kSecondsPerTick) put(a, 1 / rate);
+  for (uint64_t a : kTicksPerSecond) put(a, rate);
 }
 
 constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
@@ -337,7 +516,9 @@ void patch_shared_cache_fast_svc() {
     memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
     const char* name = reinterpret_cast<const char*>(base + info.path_offset);
     bool do_svc = (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") == 0 ||
-                   strcmp(name, "/usr/lib/dyld") == 0);
+                   strcmp(name, "/usr/lib/dyld") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
+                   strcmp(name, "/System/Library/Frameworks/IOKit.framework/IOKit") == 0);
     bool do_tpidr = do_svc ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0 ||
@@ -371,7 +552,12 @@ void patch_shared_cache_fast_svc() {
                 word_patches.emplace_back(saddr + i * 4, kMovFromXzr | (insn & 31u));
                 ++total_tpidr;
               } else if (do_svc && insn == kSvcInsn && i + 1 < nw && is_safe_svc_next(w[i + 1])) {
-                svc_sites.push_back(saddr + i * 4);
+                // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
+                // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
+                uint32_t prev = i > 0 ? w[i - 1] : 0;
+                bool skip_fast = (prev == 0xD2801710u || prev == 0x52801710u ||  // movz x16/w16, #184
+                                  prev == 0xD2800010u || prev == 0x52800010u);   // movz x16/w16, #0
+                if (!skip_fast) svc_sites.push_back(saddr + i * 4);
               }
             }
           }
@@ -404,10 +590,85 @@ void patch_shared_cache_fast_svc() {
   ILOG(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
 }
 
+
+// The [lo, hi) of the __TEXT of the cache's image `name`, or {0, 0}.
+vm::Range image_text(const char* name) {
+  const uint64_t base = g_cache.base;
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000) return {};
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    if (strcmp(reinterpret_cast<const char*>(base + info.path_offset), name) != 0) continue;
+    uint32_t mh[8];
+    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
+    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) return {};
+    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
+    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+      uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
+      if (len < 8 || len > mh[5] - at) break;
+      if (cmd == 0x19 && len >= 72 && !strncmp(reinterpret_cast<const char*>(cmds + at + 8), "__TEXT", 16)) {
+        uint64_t vmaddr = rd<uint64_t>(cmds + at + 24), vmsize = rd<uint64_t>(cmds + at + 32);
+        return {vmaddr, vmaddr + vmsize};
+      }
+      at += len;
+    }
+    return {};
+  }
+  return {};
+}
+
+// Where a core has no PAuth, each PACGA traps and ikernel computes its code in the SIGILL
+// handler (kernel/isa_compat.cpp). The cache's hot ones (CoreFoundation's checks of an
+// object's signed fields, libobjc's hash of a buffer: one PACGA each 8 bytes) then cost
+// more in signals than all the rest of the work; patch_pacga rewrites each that traps to a
+// B into a stub (kernel/pacga.h). A B reaches ±128 MiB. The cache's code comes in subcaches
+// of under 128 MiB, each followed by its stubs and a gap of some MiB to the next: a region
+// at the start of each gap reaches the whole subcache before it. The regions are reserved
+// here, executable and read-only like the cache, and kept with it across exec, as are the
+// sites rewritten to branch into them.
+constexpr uint64_t kPacgaRegionBytes = 0x80000;  // 512 KiB: some 7,700 stubs
+void reserve_pacga_regions() {
+  g_npacga_regions = 0;
+  g_pacga_sites = 0;
+  g_pacga_keep = {};
+  if (!isa_compat::pacga_stubs()) return;
+  // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
+  g_pacga_keep = image_text("/usr/lib/system/libcorecrypto.dylib");
+  for (int i = 0; i < g_nexec_maps && g_npacga_regions < kMaxPacgaRegions; ++i) {
+    const uint64_t lo = vm::round_up(g_exec_maps[i].hi);
+    if (lo < vm::kSharedRegionBase || lo + kPacgaRegionBytes > vm::kNestingStart) continue;
+    if (!vm::is_free(lo, kPacgaRegionBytes) || g_nro_ranges >= kMaxRoRanges) continue;
+    void* mem = mmap(reinterpret_cast<void*>(lo), kPacgaRegionBytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (mem == MAP_FAILED) continue;
+    const size_t used = pacga::emit_routine(static_cast<uint8_t*>(mem), isa_compat::generic_key());
+    __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + used);
+    if (mprotect(mem, kPacgaRegionBytes, PROT_READ | PROT_EXEC) != 0) {
+      munmap(mem, kPacgaRegionBytes);
+      continue;
+    }
+    vm::mark(lo, kPacgaRegionBytes, true);
+    g_ro_ranges[g_nro_ranges++] = {lo, lo + kPacgaRegionBytes};
+    pacga::Region& r = g_pacga_regions[g_npacga_regions++];
+    r.lo = lo;
+    r.hi = lo + kPacgaRegionBytes;
+    r.used.store(pacga::kRoutineBytes, std::memory_order_release);
+  }
+  ILOG(kLoad, "pacga: %d stub regions beside %d code mappings", g_npacga_regions, g_nexec_maps);
+}
+
 }  // namespace
 
 namespace {
-struct KnownFile { uint64_t dev, ino; char path[256]; };
+struct KnownFile { uint64_t dev, ino; char path[path::kMax]; };
+
+// Main stack reservation shared between map_macho (to exclude it from PIE ASLR slides)
+// and build_stack.
+constexpr uint64_t kMainStackSize = 8 << 20;
+constexpr uint64_t kMainStackTop = 0x170000000ull;
+constexpr uint64_t kMainStackGuard = kMainStackTop - kMainStackSize - vm::kPage;
 KnownFile g_known[16];
 int g_nknown;
 }  // namespace
@@ -427,6 +688,24 @@ const char* known_path(uint64_t dev, uint64_t ino) {
   return nullptr;
 }
 
+const char* shared_cache_dir() {
+  // iOS keeps the cache in the OS cryptex; watchOS keeps it on System; macOS uses System/Library/dyld.
+  static const char* const kDirs[] = {
+      "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+      "/System/Cryptexes/OS/System/Library/dyld",
+      "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+      "/System/Library/Caches/com.apple.dyld",
+  };
+  static const char* found = nullptr;
+  if (found) return found;
+  for (const char* d : kDirs) {
+    char guest[path::kMax], host[path::kMax];
+    snprintf(guest, sizeof guest, "%s/dyld_shared_cache_arm64e", d);
+    if (path::resolve(guest, true, host) == 0 && access(host, R_OK) == 0) return found = d;
+  }
+  return found = kDirs[0];
+}
+
 void map_shared_cache(const char* guest_dir) {
   g_nknown = 0;
   g_cache = SharedCache{};
@@ -435,6 +714,7 @@ void map_shared_cache(const char* guest_dir) {
   g_nro_ranges = 0;
   g_cache_ready = false;
   g_cache_overflow = false;
+  g_nexec_maps = 0;
   snprintf(g_cache_dir, sizeof g_cache_dir, "%s", guest_dir);
   char host[path::kMax];
   if (path::resolve(guest_dir, true, host) != 0) fatal("cache dir %s", guest_dir);
@@ -451,9 +731,24 @@ void map_shared_cache(const char* guest_dir) {
     map_cache_file(p, false);
   }
   closedir(d);
-  if (gpu::present()) restore_metal_compositor();
+  g_cache_metal = needs_metal();
+  if (g_cache_metal) {
+    // An iPad's QuartzCore is the phone's, at the phone's addresses (restore_metal_compositor
+    // looks before it writes). macOS has no CPU-only QuartzCore patches to undo.
+    if (identity::ios()) restore_metal_compositor();
+    else if (!identity::mac())
+      apply_cache_words(host, gpu::kept_from("backboardd") ? "idroid-restore-apps" : "idroid-restore");
+  }
+  // Even GPU-backed extensions send their snapshots to the CPU window server.
+  if (identity::ios() && (!gpu::present() || gpu::kept_from("backboardd"))) {
+    apply_cache_words(host, "idroid-cpu");
+  }
+  g_cache_cpu_apps = needs_cpu_apps();
+  if (g_cache_cpu_apps) apply_cache_words(host, "idroid-cpu-apps");
+  if (identity::phone()) set_counter_rate();
   patch_shared_cache_fast_svc();
   make_dynamic_region(guest_dir);
+  reserve_pacga_regions();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
     uint64_t dlen = vm::round_up(g_cache.dynamic_size);
@@ -494,12 +789,54 @@ void map_shared_cache(const char* guest_dir) {
        g_nro_ranges, g_nwr_maps, g_nwr_files);
 }
 
+void patch_pacga(uint64_t site, uint32_t insn) {
+  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return;
+  // A thread that finds another patching goes on trapping here until a later run.
+  if (g_pacga_lock.test_and_set(std::memory_order_acquire)) return;
+  struct Unlock {
+    ~Unlock() { g_pacga_lock.clear(std::memory_order_release); }
+  } unlock;
+  bool code = false;
+  for (int i = 0; i < g_nexec_maps && !code; ++i)
+    code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
+  // Another thread may have rewritten the site since this one trapped.
+  if (!code || *reinterpret_cast<const uint32_t*>(site) != insn) return;
+  for (int i = 0; i < g_npacga_regions; ++i) {
+    pacga::Region& r = g_pacga_regions[i];
+    uint64_t used = 0;
+    if (!pacga::region_has_room(r, pacga::kStubBytes, &used)) continue;
+    uint32_t stub[pacga::kStubBytes / 4], branch;
+    const uint64_t at = r.lo + used;
+    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, insn);
+    if (!size || !pacga::region_has_room(r, size) || !pacga::encode_b(site, at, &branch)) continue;
+    // The stub first, then publish `used`, then the site word: a thread that sees
+    // `branch` at `site` also sees the stub in `[r.lo + kRoutineBytes, r.lo + used)`.
+    if (!vm::write_code(at, stub, size, true)) return;
+    r.used.store(used + size, std::memory_order_release);
+    if (!vm::write_code(site, &branch, 4, true)) return;
+    ++g_pacga_sites;
+    ILOG(kLoad, "pacga: %#llx -> stub %#llx (%llu sites)", (unsigned long long)site,
+         (unsigned long long)at, (unsigned long long)g_pacga_sites);
+    return;
+  }
+}
+
+bool is_pacga_branch(uint64_t site, uint32_t insn) {
+  if (!g_npacga_regions || (site >= g_pacga_keep.lo && site < g_pacga_keep.hi)) return false;
+  bool code = false;
+  for (int i = 0; i < g_nexec_maps && !code; ++i)
+    code = site >= g_exec_maps[i].lo && site + 4 <= g_exec_maps[i].hi;
+  return code && pacga::is_stub_branch(site, insn, g_pacga_regions, g_npacga_regions);
+}
+
 void reset_and_map_shared_cache(const char* guest_dir) {
-  if (g_cache_ready && !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
+  // One thread now: a lock another thread held at fork is no one's.
+  g_pacga_lock.clear();
+  if (g_cache_ready && g_cache_metal == needs_metal() && g_cache_cpu_apps == needs_cpu_apps() &&
+      !vm::ro_cache_dirty() && strcmp(guest_dir, g_cache_dir) == 0) {
     vm::reset_keeping(g_ro_ranges, g_nro_ranges);
     g_nknown = 0;
-    register_file(g_cache.dev, g_cache.ino,
-                  "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e");
+    register_file(g_cache.dev, g_cache.ino, cache_guest_path());
     for (int f = 0; f < g_nwr_files; ++f) {
       int fd = open(g_wr_files[f], O_RDONLY | O_CLOEXEC);
       if (fd < 0) fatal("open %s: %s", g_wr_files[f], strerror(errno));
@@ -543,34 +880,135 @@ void rewrite_tpidrro(uint64_t addr, uint64_t len) {
   }
 }
 
+// Look only in mapped dyld data segments. An absent or inconsistent section
+// leaves the initial record empty and does not change whether the image loads.
+static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped, Image* out) {
+  const char* name = reinterpret_cast<const char*>(seg + 8);
+  if (strncmp(name, "__DATA", 16) && strncmp(name, "__DATA_DIRTY", 16)) return;
+  uint32_t nsects = rd<uint32_t>(seg + 64);
+  if (nsects > (cmdsize - 72) / 80) return;  // segment_command_64 followed by section_64
+  uint64_t base = rd<uint64_t>(seg + 24), span = rd<uint64_t>(seg + 32);
+  if (mapped < base) return;
+  for (uint32_t i = 0; i < nsects; ++i) {
+    const uint8_t* sect = seg + 72 + i * 80;
+    if (memcmp(sect, "__all_image_info", 16) || memcmp(sect + 16, seg + 8, 16)) continue;
+    uint64_t addr = rd<uint64_t>(sect + 32), size = rd<uint64_t>(sect + 40);
+    if (!size || size > span || addr < base || addr - base > span - size) continue;
+    out->all_image_info_addr = mapped + (addr - base);
+    out->all_image_info_size = size;
+    return;
+  }
+}
+
 static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
-  char host[path::kMax];
-  if (int e = path::resolve(guest_path, true, host)) return e;
+  *out = Image{};
+  char host[path::kMax], canonical[path::kMax];
+  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
   int fd = open(host, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return darwin::err(errno);
   struct stat st;
   fstat(fd, &st);
-  uint8_t hdr[32];
-  if (pread(fd, hdr, 32, 0) != 32 || rd<uint32_t>(hdr) != 0xFEEDFACF ||
-      rd<uint32_t>(hdr + 4) != 0x0100000C || rd<uint32_t>(hdr + 12) != filetype) {
+  uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
+  uint8_t fat[8];
+  if (pread(fd, fat, 8, 0) == 8) {
+    uint32_t magic = be32(fat);
+    if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
+      bool wide = magic == 0xCAFEBABF;
+      uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
+      std::vector<uint8_t> arch(entsize);
+      bool found = false;
+      // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
+      // usable arm64 slice as a fallback while looking for the native arm64e one.
+      const uint64_t file_size = limit;
+      for (uint32_t i = 0; i < n; ++i) {
+        if (pread(fd, arch.data(), entsize, 8 + static_cast<off_t>(i) * entsize) !=
+            static_cast<ssize_t>(entsize))
+          break;
+        if (be32(arch.data()) != 0x0100000C) continue;
+        uint64_t off = wide ? be64(arch.data() + 8) : be32(arch.data() + 8);
+        uint64_t size = wide ? be64(arch.data() + 16) : be32(arch.data() + 12);
+        bool arm64e = (be32(arch.data() + 4) & 0x00ffffff) == 2;
+        if ((!found || arm64e) && off <= file_size && size <= file_size - off) {
+          base = off;
+          limit = size;
+          found = true;
+          if (arm64e || !identity::mac()) break;
+        }
+      }
+      if (!found) { close(fd); return 8; }
+      ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
+           (unsigned long long)limit);
+    }
+  }
+  uint8_t hdr[macho::kHeaderSize];
+  if (limit < macho::kHeaderSize ||
+      pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) != sizeof hdr) {
     close(fd);
     return 8;  // ENOEXEC
   }
-  uint32_t ncmds = rd<uint32_t>(hdr + 16), sizeofcmds = rd<uint32_t>(hdr + 20);
-  uint8_t* cmds = static_cast<uint8_t*>(alloca(sizeofcmds));
-  if (pread(fd, cmds, sizeofcmds, 32) != static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
+  const macho::Header header = macho::parse_header(hdr);
+  if (header.magic != macho::kMagic64 || header.cputype != macho::kCpuTypeArm64 ||
+      header.filetype != filetype) {
+    close(fd);
+    return 8;  // ENOEXEC
+  }
+  // The header states the command table's size; it has to be in the slice, and the
+  // commands inside it (XNU checks both before it reads any command).
+  uint32_t ncmds = header.ncmds, sizeofcmds = header.sizeofcmds;
+  if (!macho::commands_in_file(sizeofcmds, limit)) {
+    close(fd);
+    return 8;  // ENOEXEC
+  }
+  std::vector<uint8_t> command_bytes(sizeofcmds);
+  uint8_t* cmds = command_bytes.data();
+  if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
+      static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
+  uint32_t platform = 2;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
+  // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
+  // (skipped when --probe/--poke is active so absolute guest addresses stay deterministic).
   uint64_t slide = 0, dyld_tramp = 0;
+  if (filetype == 2 && (header.flags & 0x200000u /* MH_PIE */) && !probes_configured()) {
+    uint64_t lo = ~0ull, hi = 0;
+    for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
+      uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+      if (!size) { close(fd); return 8; }
+      if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
+        uint64_t seg_vm = rd<uint64_t>(cmds + off + 24);
+        uint64_t seg_sz = rd<uint64_t>(cmds + off + 32);
+        if (seg_sz && seg_vm >= vm::kGuestLo) {
+          if (seg_vm < lo) lo = seg_vm;
+          if (seg_vm + seg_sz > hi) hi = seg_vm + seg_sz;
+        }
+      }
+      off += size;
+    }
+    uint64_t ceiling = g_cache.base ? g_cache.base : vm::guest_hi();
+    if (hi <= kMainStackGuard && kMainStackGuard < ceiling) ceiling = kMainStackGuard;
+    if (lo < hi && hi + vm::kPage <= ceiling) {
+      uint32_t r = 0;
+      if (getrandom(&r, sizeof r, 0) != sizeof r) r = static_cast<uint32_t>(getpid());
+      uint64_t max_pages = (ceiling - hi) / vm::kPage;
+      uint64_t cap = max_pages < 0x400ull ? max_pages : 0x400ull;  // up to 16 MiB
+      uint64_t cand = (1ull + (r % cap)) * vm::kPage;
+      // Exclude any slide that would overlap the fixed main stack or its guard page.
+      if (lo + cand >= kMainStackTop || hi + cand <= kMainStackGuard) slide = cand;
+    }
+  }
   if (filetype == 7) {
     uint64_t total = 0;
     for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
-      if (rd<uint32_t>(cmds + off) == 0x19) {
+      uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+      if (!size) { close(fd); return 8; }
+      if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+        if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
         uint64_t end = rd<uint64_t>(cmds + off + 24) + rd<uint64_t>(cmds + off + 32);
         if (end > total) total = end;
       }
-      off += rd<uint32_t>(cmds + off + 4);
+      off += size;
     }
     uint64_t aligned_total = vm::round_up(total);
     slide = vm::allocate(aligned_total + vm::kPage, 0x104000000ull);
@@ -578,11 +1016,17 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     dyld_tramp = slide + aligned_total;
   }
   for (uint32_t i = 0, off = 0; i < ncmds; ++i) {
-    uint32_t cmd = rd<uint32_t>(cmds + off), size = rd<uint32_t>(cmds + off + 4);
-    if (cmd == 0x5 /* LC_UNIXTHREAD */ && rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
+    uint32_t cmd, size = macho::command_at(cmds, sizeofcmds, off, &cmd);
+    if (!size) { close(fd); return 8; }
+    if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
+      platform = rd<uint32_t>(cmds + off + 8);
+    }
+    if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 34 * 8 /* flavor, count, ARM_THREAD_STATE64 */ &&
+        rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
       entry = rd<uint64_t>(cmds + off + 16 + 32 * 8) + slide;  // pc after x0..x28, fp, lr, sp
     }
     if (cmd == 0x19 /* LC_SEGMENT_64 */) {
+      if (size < 72 /* sizeof(segment_command_64) */) { close(fd); return 8; }
       const uint8_t* c = cmds + off;
       char name[17] = {};
       memcpy(name, c + 8, 16);
@@ -593,14 +1037,19 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
         if (!vm::range_in_guest(vmaddr, vmsize)) { close(fd); return 8; }
         uint64_t mapped = 0;
         if (filesize) {
+          if (base && (fileoff > limit || filesize > limit - fileoff)) { close(fd); return 8; }
           mapped = (filesize + host_page - 1) & ~(host_page - 1);
           int prot = to_host_prot(initprot) | (initprot ? PROT_READ : 0);
           void* r = mmap(reinterpret_cast<void*>(vmaddr), mapped, prot | PROT_WRITE,
-                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(fileoff));
+                         MAP_PRIVATE | MAP_FIXED, fd, static_cast<off_t>(base + fileoff));
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
           if (mapped > filesize) memset(reinterpret_cast<void*>(vmaddr + filesize), 0, mapped - filesize);
           if (initprot & 4) {
             rewrite_tpidrro(vmaddr, filesize);
+            // write_code restores permissions a whole guest page at a time.
+            // A short segment can end on a 4 KiB host boundary inside one.
+            if (!fileoff && prot == (PROT_READ | PROT_EXEC) && vmaddr == vm::round_down(vmaddr))
+              isa_compat::note_image(vmaddr, mapped == vm::round_down(mapped) ? filesize : vm::round_down(mapped));
             if (filetype == 7 && dyld_tramp) {
               // Rewrite standalone /usr/lib/dyld's svc #0x80 sites to the adjacent trampoline page.
               auto* w = reinterpret_cast<uint32_t*>(vmaddr);
@@ -635,6 +1084,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (r == MAP_FAILED) { close(fd); return darwin::err(errno); }
         }
         vm::mark(vmaddr, vmsize, true);
+        memobj::bump_maps_gen();
+        if (filetype == 7 && !out->all_image_info_addr) find_dyld_info(c, size, vmaddr, out);
         ILOG(kLoad, "exe %s %#llx+%#llx prot %u", name, (unsigned long long)vmaddr,
              (unsigned long long)vmsize, initprot);
       }
@@ -645,8 +1096,10 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (!mh) return 8;
   out->mh = mh;
   out->entry = entry;
+  out->platform = platform;
+  if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
-  register_file(dev, st.st_ino, guest_path);
+  register_file(dev, st.st_ino, canonical);
   out->dev = dev;
   out->ino = st.st_ino;
   return 0;
@@ -658,22 +1111,32 @@ int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_pa
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
   // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.
-  constexpr uint64_t kSize = 8 << 20;
-  constexpr uint64_t kTop = 0x170000000ull;
+  constexpr uint64_t kSize = kMainStackSize;
+  constexpr uint64_t kTop = kMainStackTop;
   uint64_t lo = kTop - kSize;
   if (!vm::is_free(lo - vm::kPage, kSize + vm::kPage)) fatal("stack range taken");
   vm::mark(lo - vm::kPage, kSize + vm::kPage, true);  // guard page stays PROT_NONE
   if (mmap(reinterpret_cast<void*>(lo), kSize, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
     fatal("stack: %s", strerror(errno));
+  memobj::bump_maps_gen();
   *stack_lo = lo;
   *stack_hi = kTop;
 
   uint64_t rnd[6];
-  getrandom(rnd, sizeof rnd, 0);
+  if (getrandom(rnd, sizeof rnd, 0) != sizeof rnd) memset(rnd, 0, sizeof rnd);
+  // XNU populates apple[0] executable_path from vn_getpath(imgp->ip_vp) — the canonical
+  // symlink-resolved path (e.g. /private/var/containers/...) rather than the unresolved
+  // caller path (/var/containers/...). Frameworks such as Meta's PNGraphQLModel match
+  // _dyld_get_image_name(i) against NSBundle.mainBundle.bundlePath (which is canonicalized);
+  // passing /var/... caused every app-bundle image to miss the prefix check.
+  char host[path::kMax], canonical[path::kMax];
+  const char* exe_path =
+      path::resolve(guest_path, true, host, canonical) == 0 ? canonical : guest_path;
+  char exec_apple[path::kMax + 32];
+  snprintf(exec_apple, sizeof exec_apple, "executable_path=%s", exe_path);
   char apple[12][160];
   int napple = 0;
-  snprintf(apple[napple++], 160, "executable_path=%s", guest_path);
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
   snprintf(apple[napple++], 160, "main_stack=0x%llx,0x%llx,0x%llx,0x%llx",
            (unsigned long long)kTop, (unsigned long long)kSize, (unsigned long long)lo, 0ull);
@@ -708,6 +1171,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   ptrs[np++] = 0;
   for (int i = 0; i < nenv; ++i) ptrs[np++] = push_str(envp[i]);
   ptrs[np++] = 0;
+  ptrs[np++] = push_str(exec_apple);
   for (int i = 0; i < napple; ++i) ptrs[np++] = push_str(apple[i]);
   ptrs[np++] = 0;
   sp &= ~15ull;

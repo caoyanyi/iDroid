@@ -60,7 +60,10 @@ enum Op : uint32_t {
   // surface's pages itself. out[0] is 1 where the picture is in the display's own buffer as
   // the call returns (the host's window drew it, a copy on the GPU, ordered before any work
   // on the surface that comes after): the display reads the surface no more, so it may be
-  // drawn into again at once, while this picture is still on the screen.
+  // drawn into again at once, while this picture is still on the screen. in[1], where nonzero,
+  // is when the compositor gave the swap (its SwapEnd, CLOCK_MONOTONIC nanoseconds) and in[2]
+  // the panel's refresh period in nanoseconds: the host times its part of the frame, the swap
+  // to the window's picture of it, against the refresh (gpu/host/frame_hint.hpp).
   kPresent = 11,
 
   // Surfaces in place: the GPU works on an IOSurface's own pages (reims-vgpu's surface blocks,
@@ -79,7 +82,31 @@ enum Op : uint32_t {
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+
+  // One wait, one present and one release, in order. in[0..2] as kPresent,
+  // in[3..5] as kEventWait and in[6..7] as kEventSignal. out[0] is SwapResult.
+  // An older host returns kIOReturnUnsupported before touching any event.
+  kSwap = 15,
 };
+
+enum class SwapResult : uint64_t {
+  Separate,    // use the three individual requests
+  WaitFailed,  // only the wait was attempted
+  Panel,       // waited, host declined the picture
+  Held,        // host still needs the surface
+  Copied,      // caller must send the release
+  Released,    // host sent the release after copying
+};
+
+// The host may release a surface only once the window has its own copy.
+template <class Wait, class Present, class Signal>
+SwapResult run_swap(Wait wait, Present present, Signal signal) {
+  if (!wait()) return SwapResult::WaitFailed;
+  uint64_t copied = 0;
+  if (!present(&copied)) return SwapResult::Panel;
+  if (!copied) return SwapResult::Held;
+  return signal() ? SwapResult::Released : SwapResult::Copied;
+}
 
 struct Request {
   uint32_t magic;

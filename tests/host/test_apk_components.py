@@ -31,8 +31,10 @@ class CompleteAPKTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.apk = Path(self.directory.name) / "app.apk"
 
-    def write(self, omit=None, empty=None):
+    def write(self, omit=None, empty=None, wire_version="3"):
         with zipfile.ZipFile(self.apk, "w") as archive:
+            if wire_version is not None:
+                archive.writestr(checker.WIRE_PREFIX + wire_version, b"")
             for name in checker.REQUIRED_FILES:
                 if name != omit:
                     archive.writestr(name, b"" if name == empty else b"component")
@@ -56,6 +58,22 @@ class CompleteAPKTest(unittest.TestCase):
     def test_empty_wire_version_marker_is_valid(self):
         self.write(empty="assets/gpu/reims-graphics.bundle/wire-version-3")
         checker.check_apk(self.apk)
+
+    def test_new_wire_protocol_version_is_valid(self):
+        self.write(wire_version="22")
+        checker.check_apk(self.apk)
+
+    def test_missing_wire_protocol_is_rejected(self):
+        self.write(wire_version=None)
+        with self.assertRaisesRegex(ValueError, "exactly one GPU wire-version"):
+            checker.check_apk(self.apk)
+
+    def test_ambiguous_wire_protocol_is_rejected(self):
+        self.write()
+        with zipfile.ZipFile(self.apk, "a") as archive:
+            archive.writestr(checker.WIRE_PREFIX + "22", b"")
+        with self.assertRaisesRegex(ValueError, "exactly one GPU wire-version"):
+            checker.check_apk(self.apk)
 
     def test_duplicate_component_is_rejected(self):
         self.write()
@@ -111,8 +129,13 @@ class CompleteAPKTest(unittest.TestCase):
                 kernel = (app / "src/dev/idroid/panel/Kernel.java").read_text()
                 self.assertEqual(kernel.count('cmd.add("--guest-errors");'), int(enabled))
                 self.assertEqual(kernel.count('cmd.add("--panel-port");'), 1)
+                self.assertEqual(kernel.count('cmd.add("--panel-socket");'), 1)
+                self.assertEqual(kernel.count('cmd.add("--audio-socket");'), 1)
+                self.assertNotIn("PanelLink.PORT", kernel)
                 self.assertIn("BatteryLink.socketPath(c)", kernel)
                 self.assertIn('cmd.add("--root");', kernel)
+                settings = (app / "src/dev/idroid/panel/SettingsActivity.java").read_text()
+                self.assertNotIn("UpdateCheck.setBeta(this", settings)
 
 
 if __name__ == "__main__":

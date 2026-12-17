@@ -3,7 +3,7 @@
 
 """Package a separate local test app from current sources and matching prebuilt components.
 
-Requires a built arm64 ikernel, Android API 36 jar, NDK sysroot/libraries, Clang/LLD,
+Requires a built arm64 ikernel, Android API 37 jar, NDK sysroot/libraries, Clang/LLD,
 aapt2, D8, zipalign and apksigner. --components-apk supplies matching GPU libraries,
 audio and guest daemons; --fwprep supplies a freshly built firmware preparer.
 The upstream Android sources and branding are staged; they are not renamed in place.
@@ -59,16 +59,17 @@ def stage_sources(stage, account_diagnostics=False):
     anchor = '        cmd.add("--root");'
     if text.count(anchor) != 1:
         raise RuntimeError("Kernel boot options changed: review test-app port isolation")
-    text = text.replace(anchor, '        cmd.add("--panel-port");\n        cmd.add(String.valueOf(PanelLink.PORT));\n' + anchor)
     if account_diagnostics:
         text = text.replace(anchor, '        cmd.add("--guest-errors");\n        cmd.add("' + ACCOUNT_ERROR_PROGRAMS + '");\n' + anchor)
     kernel.write_text(text)
-    panel = sources / "PanelLink.java"
-    panel.write_text(panel.read_text().replace("static final int PORT = 27042;", "static final int PORT = 28042;"))
     settings = sources / "SettingsActivity.java"
     text = settings.read_text().replace('label(head, "iDroid",', 'label(head, "Orchid Runtime",')
     text = text.replace("getString(R.string.settings_version, version()), v -> checkUpdate()", '"本地测试构建 " + version(), null')
     text = text.replace('        row(g, getString(R.string.settings_feedback), getString(R.string.settings_feedback_detail), v -> feedback());\n', "")
+    # The upstream beta feed publishes APKs under a different identity and signing key.
+    text = re.sub(r'        ui\.switchRow\(g, getString\(R\.string\.settings_beta\).*?'
+                  r'        ui\.footer\(g, getString\(R\.string\.settings_beta_note\)\);\n',
+                  "", text, flags=re.S)
     settings.write_text(text)
     # Keep explicit upstream attribution and license text; change the app's own visible name.
     for path in (app / "res").glob("values*/strings.xml"):
@@ -125,8 +126,9 @@ final class BootAnimation {
 }
 ''')
     (stage / "kernel").mkdir()
-    for name in ("display_link.h", "display_send.h"):
-        text = (ROOT / "kernel" / name).read_text().replace('"idroid-display"', '"orchid-runtime-display"')
+    for header in (ROOT / "kernel").glob("*.h"):
+        name = header.name
+        text = header.read_text().replace('"idroid-display"', '"orchid-runtime-display"')
         (stage / "kernel" / name).write_text(text)
     (stage / "tools").mkdir()
     shutil.copyfile(ROOT / "tools/display-relay.c", stage / "tools/display-relay.c")
@@ -196,31 +198,37 @@ def main():
     stage.mkdir(parents=True)
     app = stage_sources(stage, args.account_diagnostics)
     libs = native_display(args, stage)
-    for name in ("gen", "classes", "dex"):
+    for name in ("gen", "classes", "hidden-classes", "dex"):
         (stage / name).mkdir()
     run(args.aapt2, "compile", "--dir", app / "res", "-o", stage / "res.zip")
     run(args.aapt2, "link", "--debug-mode", "-o", stage / "base.apk", "-I", args.android_jar,
         "--manifest", app / "AndroidManifest.xml", "--java", stage / "gen", "--version-code", args.version_code,
         "--version-name", args.version_name, stage / "res.zip")
-    run("javac", "--release", "8", "-Xlint:-options", "-cp", args.android_jar, "-d", stage / "classes",
+    # Hidden API stubs are for compilation only; runtime jars go into the DEX.
+    run("javac", "--release", "8", "-Xlint:-options", "-cp", args.android_jar,
+        "-d", stage / "hidden-classes", *sorted((app / "hidden-api").rglob("*.java")))
+    runtime_jars = sorted((app / "libs/runtime").glob("*.jar"))
+    classpath = os.pathsep.join(map(str, [args.android_jar, stage / "hidden-classes", *runtime_jars]))
+    run("javac", "--release", "8", "-Xlint:-options", "-cp", classpath, "-d", stage / "classes",
         *sorted((app / "src").rglob("*.java")), *sorted((stage / "gen").rglob("*.java")))
+    dex_args = stage / "dex-args.txt"
+    dex_args.write_text("\n".join(map(str, [*sorted((stage / "classes").rglob("*.class")), *runtime_jars])) + "\n")
     run("java", "-cp", args.d8_jar, "com.android.tools.r8.D8", "--lib", args.android_jar,
-        "--min-api", "26", "--output", stage / "dex", *sorted((stage / "classes").rglob("*.class")))
+        "--min-api", "26", "--output", stage / "dex", "@" + str(dex_args))
     retained = ["lib/arm64-v8a/" + name for name in
                 ("libgpuhost.so", "libreims_vgpu.so", "libreims_vgpu_compile.so")]
     with zipfile.ZipFile(args.components_apk) as source, zipfile.ZipFile(stage / "base.apk", "a", zipfile.ZIP_DEFLATED) as out:
         for name in retained:
             out.writestr(name, source.read(name))
         for name in source.namelist():
-            if name.startswith(("assets/gpu/", "assets/audio/")) and not name.endswith("/"):
+            if name.endswith("/"):
+                continue
+            if name.startswith("assets/") and name not in (
+                    "assets/LICENSE", "assets/NOTICES.txt", "assets/LOCAL-BUILD.txt", "assets/daemons/idroid-dns"):
+                # Keep every device's Metal/audio bundles, camera provider, daemons and share helper.
                 out.writestr(name, source.read(name))
-            elif name.startswith(("assets/installer/", "assets/daemons/")) and not name.endswith("/"):
-                if not name.endswith("/idroid-dns"):
-                    out.writestr("assets/daemons/" + name.rsplit("/", 1)[-1], source.read(name))
-            elif name.startswith("lib/arm64-v8a/") and not name.endswith("/") and name not in retained and name.rsplit("/", 1)[-1] not in (
+            elif name.startswith("lib/arm64-v8a/") and name not in retained and name.rsplit("/", 1)[-1] not in (
                     "libikernel.so", "libfwprep.so", "libidroidpanel.so", "libidroidrelay.so"):
-                # Keep the driver and all of its companion hooks, including ones added by
-                # a newer matching component build. The app's own binaries are rebuilt above.
                 out.writestr(name, source.read(name))
         out.writestr("assets/daemons/idroid-dns", dns)
         for path in sorted(libs.iterdir()):

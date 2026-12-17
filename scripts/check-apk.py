@@ -6,6 +6,7 @@
 import argparse
 from collections import Counter
 from pathlib import Path
+import re
 import zipfile
 
 
@@ -27,7 +28,6 @@ REQUIRED_FILES = (
     "lib/arm64-v8a/libmain_hook.so",
     "assets/gpu/reims-graphics.bundle/Info.plist",
     "assets/gpu/reims-graphics.bundle/reims-graphics",
-    "assets/gpu/reims-graphics.bundle/wire-version-3",
     "assets/audio/iDroidAudio.driver/Info.plist",
     "assets/audio/iDroidAudio.driver/iDroidAudio",
     "assets/daemons/idroid-installd",
@@ -35,8 +35,8 @@ REQUIRED_FILES = (
     "assets/LICENSE",
     "assets/NOTICES.txt",
 )
-# build-gpu.sh creates this empty protocol-version marker; its name is the value.
-EMPTY_MARKERS = {"assets/gpu/reims-graphics.bundle/wire-version-3"}
+# build-gpu.sh creates an empty marker whose name carries the pinned protocol version.
+WIRE_PREFIX = "assets/gpu/reims-graphics.bundle/wire-version-"
 
 
 def check_apk(path):
@@ -48,8 +48,13 @@ def check_apk(path):
                 problems.append("missing " + name)
             elif counts[name] != 1:
                 problems.append("duplicate " + name)
-            elif name not in EMPTY_MARKERS and archive.getinfo(name).file_size == 0:
+            elif archive.getinfo(name).file_size == 0:
                 problems.append("empty " + name)
+        markers = [name for name in counts if re.fullmatch(re.escape(WIRE_PREFIX) + r"[0-9]+", name)]
+        if len(markers) != 1:
+            problems.append("expected exactly one GPU wire-version marker")
+        elif counts[markers[0]] != 1:
+            problems.append("duplicate " + markers[0])
         if problems:
             raise ValueError("; ".join(problems))
         bad = archive.testzip()

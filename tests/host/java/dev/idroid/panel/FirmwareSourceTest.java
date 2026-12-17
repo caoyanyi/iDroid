@@ -12,6 +12,9 @@ public final class FirmwareSourceTest {
         long length = 64;
         Response() throws Exception { super(new URL("https://mirror.example/firmware.ipsw")); }
         public String getHeaderField(String name) { return name.equals("Content-Range") ? range : null; }
+        public java.util.Map<String, java.util.List<String>> getHeaderFields() {
+            return java.util.Collections.singletonMap("Content-Range", java.util.Collections.singletonList(range));
+        }
         public long getContentLengthLong() { return length; }
         public String getContentEncoding() { return encoding; }
         public void connect() { }
@@ -25,7 +28,7 @@ public final class FirmwareSourceTest {
     }
 
     private static void badRange(Response r) throws Exception {
-        try { FirmwareDownload.validateRange(r, 0, 63); throw new AssertionError("accepted bad response"); }
+        try { FirmwareDownload.validateRange(r, 0, 63, 11435790353L); throw new AssertionError("accepted bad response"); }
         catch (IOException expected) { }
     }
 
@@ -36,17 +39,17 @@ public final class FirmwareSourceTest {
                 "https://user:pass@mirror.example/fw.ipsw", "https://mirror.example/#fragment",
                 "https:///fw.ipsw", "https://mirror.example/a b.ipsw"}) badUrl(url);
         Response r = new Response();
-        FirmwareDownload.validateRange(r, 0, 63);
+        FirmwareDownload.validateRange(r, 0, 63, 11435790353L);
         r.range = "bytes 11435724817-11435790352/11435790353";
         r.length = 65536;
-        FirmwareDownload.validateRange(r, -65536, -1);
+        FirmwareDownload.validateRange(r, -65536, -1, 11435790353L);
         r.range = null; badRange(r);
         r.range = "bytes 1-64/11435790353"; r.length = 64; badRange(r);
         r.range = "bytes 0-63/1000"; badRange(r);
         r.range = "bytes 0-63/11435790353"; r.length = 65; badRange(r);
         r.length = 64; r.encoding = "gzip"; badRange(r);
-        r.encoding = "identity"; FirmwareDownload.validateRange(r, 0, 63);
-        r.length = -1; FirmwareDownload.validateRange(r, 0, 63);
+        r.encoding = "identity"; FirmwareDownload.validateRange(r, 0, 63, 11435790353L);
+        r.length = -1; FirmwareDownload.validateRange(r, 0, 63, 11435790353L);
         System.out.println("done: firmware URLs, suffix ranges, offsets, file size, length and encoding");
     }
 }

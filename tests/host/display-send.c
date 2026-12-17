@@ -1,30 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// A stalled GPU host must not block the Android UI while it holds the display mutex.
+#define _GNU_SOURCE
+
+// Exercise the relay itself: a full output queue must not block the opposite direction.
 #include <assert.h>
-#include <time.h>
-#include <unistd.h>
-#include "../../kernel/display_send.h"
+#define main display_relay_main
+#include "../../tools/display-relay.c"
+#undef main
 
 int main(void) {
   alarm(3);
-  int pair[2];
-  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) == 0);
-  int size = 1024;
-  assert(setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
-  struct DisplayPacket packet = {kDisplayReleased, 1, 0, 0, 0};
-  assert(display_reply(pair[0], &packet));
+  int source[2], destination[2];
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, source) == 0);
+  assert(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, destination) == 0);
+  const struct DisplayPacket packet = {kDisplayShowing, 1, 0, 0, 0};
   struct DisplayPacket received;
-  assert(recv(pair[1], &received, sizeof received, 0) == sizeof received);
-  assert(received.magic == kDisplayReleased && received.a == 1);
-  struct timespec start, end;
-  clock_gettime(CLOCK_MONOTONIC, &start);
-  int sent = 0;
-  while (display_reply(pair[0], &packet)) assert(++sent < 10000);
-  clock_gettime(CLOCK_MONOTONIC, &end);
-  assert((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec < 100000000LL);
-  // Saturation shuts the session down, so a receive thread can reconnect.
-  assert(recv(pair[0], &received, sizeof received, 0) == 0);
-  close(pair[0]); close(pair[1]);
+  assert(send(source[0], &packet, sizeof packet, 0) == sizeof packet);
+  assert(carry(source[1], destination[0]) == 1);
+  assert(recv(destination[1], &received, sizeof received, 0) == sizeof received);
+  assert(memcmp(&packet, &received, sizeof packet) == 0);
+
+  while (send(destination[0], &packet, sizeof packet, MSG_DONTWAIT) == sizeof packet) {}
+  assert(errno == EAGAIN || errno == EWOULDBLOCK);
+  assert(send(source[0], &packet, sizeof packet, 0) == sizeof packet);
+  assert(carry(source[1], destination[0]) == 0);
+  close(source[0]);
+  close(source[1]);
+  close(destination[0]);
+  close(destination[1]);
+  puts("done: relay forwards packets and exits on output backpressure");
   return 0;
 }

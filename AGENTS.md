@@ -18,7 +18,8 @@ emulation:
   prepares the dyld shared cache, builds the IOKit registry from the device tree, and
   initializes the Data volume.
 - **Hardware rendering:** Metal runs on Android Vulkan through `reims-vgpu` + `metal2vulkan`
-  (`gpu/`), falling back to CPU rendering when unavailable.
+  (`gpu/`). A device without it is not supported: CPU rendering is something the user has
+  to choose ([gpu/README.md](gpu/README.md)).
 
 ## Non-negotiable rules
 
@@ -45,9 +46,14 @@ emulation:
   (`libfwprep.so`) and computer-side scripts run `tools/fwprep`. Put new shared-cache code
   patches in `codePatches` in `tools/fwprep/cache.go` (apply incrementally with
   `fwprep cache -patch-only DIR`).
-- **GPU patches live in `gpu/patches/`.** Edit upstream checkouts in `work/src/reims-vgpu`
-  and `work/src/metal2vulkan`, then run `scripts/gpu-sources.sh save` to export patches.
-  Never commit anything under `work/` or `build/`.
+- **GPU patches live in `gpu/patches/`,** a series per upstream source: unnumbered
+  `<slug>.patch` files (one change a patch) listed in apply order in `gpu/patches/NAME/series`.
+  Work in `work/src/reims-vgpu` and `work/src/metal2vulkan` on the branch `idroid`, where each
+  patch is a commit: a new change is a new commit, a change to an existing patch a `--fixup` of
+  its commit squashed in (`git rebase -i --autosquash refs/idroid/base`). Then run
+  `scripts/gpu-sources.sh save` to export the patches and update `series`
+  ([gpu/README.md](gpu/README.md), "The patches"). Never commit anything under `work/` or
+  `build/`.
 - **Android app execution model.** `app/` (`dev.idroid.panel`) is plain Java with no Gradle
   (`scripts/build-apk.sh`). The app itself can only execute binaries packaged as native
   libraries (`lib/arm64/lib*.so`); however, `adb shell run-as dev.idroid.panel` can execute
@@ -60,15 +66,15 @@ emulation:
 | `kernel/` | `ikernel` (C++20 static arm64 binary): traps, BSD, Mach/IPC/MIG, VM, IOKit, IOSurface, host links; `kernel/gen/` holds generated tables |
 | `app/` | Android app (`dev.idroid.panel`, plain Java + JNI, no Gradle): setup guide, boot, screen/display relay, touch, audio, IPA installer |
 | `gpu/` | Hardware rendering: `gpu-host`, patches to `reims-vgpu`/`metal2vulkan`, iOS Metal bundle compat stubs, device records, GPU tests & perf scripts |
-| `guest/` | iDroid code running inside iOS (arm64e, iOS SDK): speaker audio plugin (`guest/audio/`), IPv4 DNS bridge (`guest/dns/`), IPA installer daemon (`guest/installer/`) |
+| `guest/` | iDroid code running inside iOS (arm64e, iOS SDK): speaker audio and haptics plugin (`guest/audio/`), Camera2 capture provider (`guest/camera/`), clipboard helper (`guest/clipboard/`), IPv4 DNS bridge (`guest/dns/`), IPA installer daemon (`guest/installer/`) |
 | `tools/fwprep/` | Firmware preparation tool (Go + cgo LZFSE), built for both Android and host |
 | `tools/` | `panel.py` (panel/audio client), `display-relay.c`, `gen_logo.py`, `gen_*_names.py` |
 | `fw/` | Firmware analysis (`isa_census.py`) |
 | `scripts/` | Build, deploy, boot, test, and symbolication scripts (`device.sh` defines `IDROID_TARGET`) |
-| `tests/` | `tests/guest/` (arm64e iOS self-checking tests) and `tests/host/` (ikernel unit tests on device) |
+| `tests/` | `tests/guest/` (arm64e iOS self-checking tests), `tests/abi/` (programs run on both XNU and ikernel, whose records must agree) and `tests/host/` (ikernel unit tests on device) |
 | `docs/` | Developer documentation (`architecture.md`, `building.md`, `development.md`, `gpu/`) |
 | `site/` | Project website ([idroid.run](https://idroid.run/)) |
-| `spikes/` | Host capability probes (`p0probe.c`) |
+| `spikes/` | Host capability probes (`p0probe.c`) and Camera2 stream smoke test (`camera/`) |
 | `work/`, `build/` | Git-ignored working files (firmware, rootfs, `work/src/` reference repos) and build outputs |
 
 ## Fork commit workflow
@@ -92,6 +98,7 @@ machine with the firmware in `work/local/root`, for `run.sh`/`test-guest.sh`/`te
 # Build
 scripts/build.sh                    # ikernel -> build/android/ikernel
 scripts/build-fwprep.sh             # fwprep -> build/{android,host}/fwprep
+scripts/build-camera.sh             # Camera2 guest provider -> build/camera
 scripts/build-audio.sh              # speaker driver -> build/guest-audio
 scripts/build-dns.sh                # DNS bridge for Network.framework -> build/guest-dns
 scripts/build-installer.sh          # IPA installer daemon -> build/guest-installer
@@ -100,6 +107,8 @@ scripts/build-guest.sh              # tests/guest -> build/guest (needs iOS SDK)
 
 # Test & debug
 scripts/test-guest.sh [test...]     # self-checking guest + host tests
+scripts/test-abi.sh [test...]       # ABI tests: ikernel's answers against XNU's kept records
+scripts/test-abi.sh xnu|record      # on a Mac: check / rewrite those records from its XNU
 IDROID_TARGET=app scripts/test-guest.sh
 IDROID_TARGET=local scripts/test-guest.sh   # on arm64 Linux, no device or adb
 scripts/run.sh --log missing /usr/local/bin/foundation
@@ -141,10 +150,12 @@ Load only the document that matches your current task:
 
 | When your task involves… | Read |
 | --- | --- |
+| Android settings, user-facing text or translations | [docs/settings-and-translations.md](docs/settings-and-translations.md) |
 | `kernel/` internals, file-by-file breakdown, app internals, panel/audio links, `fwprep` pipeline | [docs/architecture.md](docs/architecture.md) |
 | Toolchains, building components, `demo.sh` staging, host-side `work/` firmware layout, `fwprep` CLI | [docs/building.md](docs/building.md) |
 | `ikernel` CLI flags (`--log`, `--probe`, `--poke`, `--scratch`, etc.), `files/ikernel.args`/`.run`, `IDROID_TARGET`, `panel.py`, `prepare-data.sh`, `fwprep cache -patch-only` | [docs/development.md](docs/development.md) |
 | Hardware rendering (`reims-vgpu`, `metal2vulkan`, `gpu-host`, Metal bundle), GPU build/tests/FPS benchmarks, GPU debugging | [gpu/README.md](gpu/README.md) |
 | GPU root-cause analyses & driver workarounds (e.g. Adreno in-place attachment reads) | [docs/gpu/README.md](docs/gpu/README.md) |
 | Known user-facing bugs, device/kernel/CPU floors, GPU compatibility status | [KNOWN-ISSUES.md](KNOWN-ISSUES.md) |
+| Checking a kernel behavior against real XNU, adding an ABI test, listing a deviation | [tests/abi/README.md](tests/abi/README.md) |
 | License exceptions, DCO sign-off, clean-room policy, trademark rules | [CONTRIBUTING.md](CONTRIBUTING.md), [TRADEMARKS.md](TRADEMARKS.md) |

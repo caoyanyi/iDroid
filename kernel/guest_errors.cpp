@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -20,6 +21,7 @@ namespace {
 char g_names[256];
 bool g_active;
 std::atomic<bool> g_observed{false};
+std::atomic<uint64_t> g_security_seen[2][2]{};
 constexpr size_t kCaptureLimit = 4096;
 struct Buffer { char bytes[512]{}; size_t size = 0; };
 thread_local Buffer g_buffers[2];
@@ -39,6 +41,12 @@ bool boundary(char c) {
 const char* program() {
   const char* base = strrchr(g_exe_path, '/');
   return base ? base + 1 : g_exe_path;
+}
+
+uint64_t monotonic_ms() {
+  timespec now{};
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+  return static_cast<uint64_t>(now.tv_sec) * 1000 + static_cast<uint64_t>(now.tv_nsec) / 1000000;
 }
 
 void scan(Buffer& buffer) {
@@ -63,8 +71,8 @@ void scan(Buffer& buffer) {
       // Wait for a delimiter: a code split between writes must never become a partial code.
       if (overflow || !boundary(*code)) continue;
       int64_t value = negative ? -static_cast<int64_t>(number) : static_cast<int64_t>(number);
-      logf("ikernel: guest-error program=%s host-pid=%d domain=%s code=%d", program(), getpid(),
-           domain, static_cast<int32_t>(value));
+      logf("ikernel: guest-error program=%s host-pid=%d domain=%s code=%d mono-ms=%llu", program(), getpid(),
+           domain, static_cast<int32_t>(value), static_cast<unsigned long long>(monotonic_ms()));
       size_t used = static_cast<size_t>(code + 1 - buffer.bytes);
       memmove(buffer.bytes, buffer.bytes + used, buffer.size - used);
       buffer.size -= used;
@@ -171,7 +179,11 @@ bool guest_errors_for(const char* path) {
   return false;
 }
 
-void guest_errors_reset() { g_buffers[0] = {}; g_buffers[1] = {}; g_observed = false; }
+void guest_errors_reset() {
+  g_buffers[0] = {}; g_buffers[1] = {}; g_observed = false;
+  for (auto& service : g_security_seen)
+    for (auto& word : service) word.store(0, std::memory_order_relaxed);
+}
 void guest_errors_program(const char* path) { g_active = guest_errors_for(path); guest_errors_reset(); }
 bool guest_errors_active() { return g_active; }
 bool guest_errors_handles(int fd) { return g_active && (fd == 1 || fd == 2); }
@@ -200,8 +212,28 @@ void guest_errors_keychain_error(uint32_t selector, int32_t result, const void* 
       }
     }
   }
-  logf("ikernel: guest-key-error program=%s host-pid=%d selector=%u op=%s key-type=%d key-class=%d result=%#x",
-       program(), getpid(), selector, operation, type, cls, static_cast<uint32_t>(result));
+  logf("ikernel: guest-key-error program=%s host-pid=%d selector=%u op=%s key-type=%d key-class=%d result=%#x mono-ms=%llu",
+       program(), getpid(), selector, operation, type, cls, static_cast<uint32_t>(result),
+       static_cast<unsigned long long>(monotonic_ms()));
+}
+
+void guest_errors_security_placeholder(GuestSecurityService service, uint32_t selector) {
+  if (!g_active) return;
+  const char* name;
+  unsigned index;
+  switch (service) {
+    case GuestSecurityService::KeyStore: name = "AppleKeyStore"; index = 0; break;
+    case GuestSecurityService::SepManager: name = "AppleSEPManager"; index = 1; break;
+    default: return;
+  }
+  // The known selector range and one marker for all others: never echo arbitrary integers
+  // repeatedly, and never take any request/response bytes into this diagnostic interface.
+  const unsigned word = selector < 64 ? 0 : 1;
+  const uint64_t bit = uint64_t{1} << (selector < 64 ? selector : 0);
+  if (g_security_seen[index][word].fetch_or(bit, std::memory_order_relaxed) & bit) return;
+  logf("ikernel: guest-security-placeholder program=%s host-pid=%d service=%s selector=%d result=0 mode=zero-output mono-ms=%llu",
+       program(), getpid(), name, selector < 64 ? static_cast<int>(selector) : -1,
+       static_cast<unsigned long long>(monotonic_ms()));
 }
 
 ssize_t guest_errors_write(int fd, const void* bytes, size_t size) {

@@ -149,8 +149,35 @@ int main() {
   clear();
   guest_errors_keychain_error(43, 0, secret, sizeof secret);
   assert(output().empty());
+
+  clear();
+  guest_errors_security_placeholder(GuestSecurityService::KeyStore, 3);
+  guest_errors_security_placeholder(GuestSecurityService::KeyStore, 3);
+  guest_errors_security_placeholder(GuestSecurityService::SepManager, 3);
+  std::string placeholders = output();
+  const std::string key_marker = "service=AppleKeyStore selector=3 result=0 mode=zero-output";
+  size_t first = placeholders.find(key_marker);
+  assert(first != std::string::npos && placeholders.find(key_marker, first + 1) == std::string::npos);
+  assert(placeholders.find("service=AppleSEPManager selector=3 result=0 mode=zero-output") != std::string::npos);
+  assert(placeholders.find("mono-ms=") != std::string::npos);
+  assert(placeholders.find("fixture") == std::string::npos);
+
+  clear();
+  guest_errors_security_placeholder(GuestSecurityService::KeyStore, 3);
+  assert(output().find(key_marker) != std::string::npos);  // A new program starts a new trace.
+  guest_errors_security_placeholder(GuestSecurityService::KeyStore, 64);
+  guest_errors_security_placeholder(GuestSecurityService::KeyStore, 0x12345678);
+  guest_errors_security_placeholder(static_cast<GuestSecurityService>(99), 3);
+  placeholders = output();
+  const std::string unknown = "service=AppleKeyStore selector=-1";
+  first = placeholders.find(unknown);
+  assert(first != std::string::npos && placeholders.find(unknown, first + 1) == std::string::npos);
+  assert(placeholders.find("305419896") == std::string::npos);
+  assert(placeholders.find("service=99") == std::string::npos);
+  clear();
   guest_errors_program("/sbin/launchd");
   guest_errors_keychain_error(43, -1, reinterpret_cast<void*>(1), 4096);
+  guest_errors_security_placeholder(GuestSecurityService::KeyStore, 3);
   assert(output().empty());
   close(kLogFd);
   puts("done: scoped guest errors, redaction, fragmentation, iovecs and EFAULT");

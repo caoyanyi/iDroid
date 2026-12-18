@@ -27,6 +27,7 @@
 #include "../../kernel/battery.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
+#include "../../kernel/guest_errors.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/iokit.h"
@@ -710,6 +711,36 @@ static void test_aks_ref_key_dispatch() {
          call_method(aks_conn, 43, {0}, nullptr, 0, 1024).ret, kBadArg);
   expect("AKS selector 43 short inband returns kIOReturnNoSpace",
          call_method(aks_conn, 43, {0}, create_in.data(), create_in.size(), 8).ret, kNoSpace);
+
+  // Scoped diagnostics distinguish generic zero-output success from the explicit methods,
+  // and include the formerly silent short-inband failure. No request data may be printed.
+  {
+    const std::string previous_program = g_exe_path;
+    snprintf(g_exe_path, sizeof g_exe_path, "/usr/libexec/akd");
+    guest_errors_configure("akd");
+    guest_errors_program(g_exe_path);
+    bool cap_ok = false;
+    int32_t placeholder_ret = -1, lock_ret = -1, short_ret = -1;
+    const char payload[] = "password=fixture-only token=fixture-token";
+    std::string logged = capture_missing_log([&] {
+      g_log_mask = 0;  // The scoped mode cannot be combined with raw missing/trap logging.
+      placeholder_ret = call_method(aks_conn, 3, {}, payload, sizeof payload, 16).ret;
+      lock_ret = call_method(aks_conn, 7, {0}, nullptr, 0, 0, 1).ret;
+      short_ret = call_method(aks_conn, 43, {0}, create_in.data(), create_in.size(), 8).ret;
+    }, cap_ok);
+    guest_errors_program("/sbin/launchd");
+    snprintf(g_exe_path, sizeof g_exe_path, "%s", previous_program.c_str());
+    expect("scoped AKS diagnostics preserve results", cap_ok && placeholder_ret == 0 &&
+           lock_ret == 0 && short_ret == kNoSpace, 1);
+    expect("scoped AKS placeholder is visible", logged.find(
+        "service=AppleKeyStore selector=3 result=0 mode=zero-output") != std::string::npos, 1);
+    expect("scoped AKS implemented method is not a placeholder", logged.find(
+        "service=AppleKeyStore selector=7") == std::string::npos, 1);
+    expect("scoped AKS short inline error is visible", logged.find("selector=43 op=oc") !=
+           std::string::npos && logged.find("result=0xe00002db") != std::string::npos, 1);
+    expect("scoped AKS diagnostics omit request contents", logged.find("fixture") == std::string::npos &&
+           logged.find("password") == std::string::npos && logged.find("token") == std::string::npos, 1);
+  }
 
   // Inband create + OOL encrypt + OOL decrypt round-trip (libaks uses 32 KiB OOL output)
   auto c_rep = call_method(aks_conn, 43, {0}, create_in.data(), create_in.size(), 1024);

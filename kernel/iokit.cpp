@@ -4094,6 +4094,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else {
           if (resp.size() > inband_out) {
             out.ret = kIOReturnNoSpace;
+            guest_errors_keychain_error(selector, out.ret, inband.data(), inband.size());
             return true;
           }
           obytes.assign(resp.begin(), resp.end());
@@ -4257,6 +4258,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (!accepting(cls)) {
         out.ret = kIOReturnUnsupported;
         return true;
+      } else {
+        // These calls reached the generic zero-output success, not an implemented method.
+        // Keep that distinction visible during scoped account diagnosis without payloads.
+        if (cls == "AppleKeyStore")
+          guest_errors_security_placeholder(GuestSecurityService::KeyStore, selector);
+        else if (cls == "AppleSEPManager")
+          guest_errors_security_placeholder(GuestSecurityService::SepManager, selector);
       }
       method_reply(obytes.data(), inband_out, oscal);
       return true;

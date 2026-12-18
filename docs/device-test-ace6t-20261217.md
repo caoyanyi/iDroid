@@ -30,7 +30,7 @@ test10 覆盖安装和启动成功，已核对设备上的主 Metal 包恢复为
 | --- | --- |
 | Apple 账号 | 仍失败，见下面的受限错误码记录；没有确认有效的修复。 |
 | App Store | 尚未验证可正常使用，不能把恢复服务登记解释为可登录、下载或运行应用。 |
-| 相机 | 确认 `cameracaptured` 缺少 Metal selector 导致崩溃；源码补丁已导出，完整重建及真机复测待完成。 |
+| 相机 | 确认 `cameracaptured` 缺少 Metal selector 导致崩溃；源码补丁已导出，组件重建完成，真机复测待完成。 |
 | 定位 | Android 精确/粗略定位均已授权，系统定位开启，guest helper 及启用标记存在；新增 provider 回退与乱序过滤，真机效果待验证。 |
 
 离线定位改动为 `a041b97`：同时独立订阅 fused、GPS 和 network，一个 provider
@@ -52,6 +52,13 @@ APK 逐项一致，证书仍为设备原安装所用的测试证书。APK SHA-25
 包生成同签名 `0.9-ace6t-test12-camera-location` / versionCode 14 候选，不自动安装。
 工作状态为 `offline/camera-job.json`，日志为 `offline/camera-build.log`；路径均相对于
 上述忽略目录。无产物、失败或等待超时会记录原因，不视为完成真机修复。
+
+12 月 18 日核对：后台任务已于 12 月 17 日 19:33（北京时间）完成。生成
+`build/releases/orchid-runtime-0.9-ace6t-test12-camera-location.apk`，30,513,521 字节，
+SHA-256 为 `b7b00e021520e27603ec11121b3de61a5848d93578facb7f4616dc1d9ef4c60c`。
+下载的 CI artifact 与 GitHub SHA-256 一致，重新打包后的组件检查通过；native bundle
+测试及真机相机验证仍未运行。账号问题的后续结果见
+[12 月 18 日排查记录](apple-account-debug-20261218.md)。
 
 ## test9 图形回归及回退
 

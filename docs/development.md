@@ -211,6 +211,15 @@ Only allowlisted NSError domain names and signed 32-bit `Code=` values are emitt
 the process wrote to the channel; it does not mean an error was found. Processing is
 bounded to the first 4096 bytes per write, so this is not a complete unified-log reader.
 
+Error records carry `mono-ms`, the host monotonic clock in milliseconds, for ordering
+events across processes. Close timestamps do not establish that two records belong to
+the same authentication request. A `guest-security-placeholder` record identifies an
+AppleKeyStore or AppleSEPManager method that reached the generic success with zeroed
+output, rather than an implemented method. These records contain a closed service name
+and a selector in 0–63 (all others become `-1`), once per service/selector/program. They
+do not contain request bytes, returned keys, credentials or identifiers. Their absence
+does not prove that all security APIs are implemented or that authentication can work.
+
 This option is off by default and cannot be combined with `--log`, `--only`, `--probe`
 or `--poke`. Its process filter is separate from `--only`, so the GPU's existing guest
 environment remains in effect for every program. Selected processes' crash strings,
